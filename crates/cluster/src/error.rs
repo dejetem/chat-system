@@ -19,4 +19,3 @@ pub enum ClusterError {
     #[error("cluster membership handle is closed")]
     Closed,
 }
-

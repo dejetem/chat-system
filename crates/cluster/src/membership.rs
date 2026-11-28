@@ -57,4 +57,3 @@ pub(crate) fn validate_timings(
     }
     Ok(())
 }
-
