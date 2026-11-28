@@ -114,6 +114,13 @@ impl InMemoryPubSubHub {
             .or_default()
             .insert(stale_node_id.to_string());
     }
+
+    /// Simulates an unclean node crash by dropping the node's channel listener without cleaning
+    /// its `user_nodes` entries (used to test Phase 8 dead-node session cleanup).
+    pub fn simulate_node_crash_for_test(&self, crashed_node_id: &str) {
+        let mut state = self.inner.write().expect("in-memory hub lock poisoned");
+        state.nodes.remove(crashed_node_id);
+    }
 }
 
 /// Per-node handle into [`InMemoryPubSubHub`] matching [`crate::RedisPubSub`] behavior.
@@ -217,6 +224,23 @@ impl PubSubBackend for InMemoryPubSub {
             }
         }
         Ok(())
+    }
+
+    async fn cleanup_dead_node(&self, dead_node_id: &str) -> Result<usize, PubSubError> {
+        self.ensure_open()?;
+        let clean_dead = validate_segment(dead_node_id, "dead_node_id")?;
+        let mut state = self.hub.inner.write().expect("in-memory hub lock poisoned");
+        state.nodes.remove(&clean_dead);
+
+        let mut removed = 0usize;
+        state.user_nodes.retain(|_, nodes| {
+            if nodes.remove(&clean_dead) {
+                removed += 1;
+            }
+            !nodes.is_empty()
+        });
+
+        Ok(removed)
     }
 
     async fn subscribe_room(&self, room_id: u64) -> Result<bool, PubSubError> {
@@ -445,6 +469,36 @@ mod tests {
         node2.shutdown().await.unwrap();
         assert_eq!(
             node1.lookup_user_nodes("bob").await.unwrap(),
+            vec!["node-1".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_dead_node_removes_orphaned_user_sessions_without_touching_live_nodes() {
+        let hub = InMemoryPubSubHub::default();
+        let node1 = hub.node("node-1");
+        let node2 = hub.node("node-2");
+
+        node1.register_user_session("bob").await.unwrap();
+        node2.register_user_session("bob").await.unwrap();
+        node2.register_user_session("alice").await.unwrap();
+        node1.register_user_session("carol").await.unwrap();
+
+        hub.simulate_node_crash_for_test("node-2");
+        assert_eq!(
+            node1.lookup_user_nodes("bob").await.unwrap(),
+            vec!["node-1".to_string(), "node-2".to_string()]
+        );
+
+        let cleaned = node1.cleanup_dead_node("node-2").await.unwrap();
+        assert_eq!(cleaned, 2);
+        assert_eq!(
+            node1.lookup_user_nodes("bob").await.unwrap(),
+            vec!["node-1".to_string()]
+        );
+        assert!(node1.lookup_user_nodes("alice").await.unwrap().is_empty());
+        assert_eq!(
+            node1.lookup_user_nodes("carol").await.unwrap(),
             vec!["node-1".to_string()]
         );
     }

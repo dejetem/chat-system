@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -319,12 +319,14 @@ impl PubSubBackend for RedisPubSub {
         self.ensure_open()?;
         let clean_user = validate_segment(username, "username")?;
         let redis_key = self.keyspace.user_nodes_key(&clean_user)?;
+        let node_users_key = self.keyspace.node_users_key(self.node_id.as_ref())?;
 
         let mut users = self.local_users.lock().await;
         let current = users.get(&clean_user).copied().unwrap_or(0);
         if current == 0 {
             let mut mgr = self.conn_manager.clone();
             let _: usize = mgr.sadd(&redis_key, self.node_id.as_ref()).await?;
+            let _: usize = mgr.sadd(&node_users_key, &clean_user).await?;
         }
         users.insert(clean_user, current + 1);
         Ok(current == 0)
@@ -333,6 +335,7 @@ impl PubSubBackend for RedisPubSub {
     async fn unregister_user_session(&self, username: &str) -> Result<bool, PubSubError> {
         let clean_user = validate_segment(username, "username")?;
         let redis_key = self.keyspace.user_nodes_key(&clean_user)?;
+        let node_users_key = self.keyspace.node_users_key(self.node_id.as_ref())?;
 
         let mut users = self.local_users.lock().await;
         let current = users.get(&clean_user).copied().unwrap_or(0);
@@ -341,6 +344,7 @@ impl PubSubBackend for RedisPubSub {
             1 => {
                 let mut mgr = self.conn_manager.clone();
                 let _: usize = mgr.srem(&redis_key, self.node_id.as_ref()).await?;
+                let _: usize = mgr.srem(&node_users_key, &clean_user).await?;
                 users.remove(&clean_user);
                 Ok(true)
             }
@@ -368,9 +372,54 @@ impl PubSubBackend for RedisPubSub {
         let clean_user = validate_segment(username, "username")?;
         let clean_node = validate_segment(stale_node_id, "stale_node_id")?;
         let redis_key = self.keyspace.user_nodes_key(&clean_user)?;
+        let node_users_key = self.keyspace.node_users_key(&clean_node)?;
         let mut mgr = self.conn_manager.clone();
         let _: usize = mgr.srem(&redis_key, &clean_node).await?;
+        let _: usize = mgr.srem(&node_users_key, &clean_user).await?;
         Ok(())
+    }
+
+    async fn cleanup_dead_node(&self, dead_node_id: &str) -> Result<usize, PubSubError> {
+        self.ensure_open()?;
+        let clean_dead = validate_segment(dead_node_id, "dead_node_id")?;
+        let node_users_key = self.keyspace.node_users_key(&clean_dead)?;
+        let mut mgr = self.conn_manager.clone();
+        let mut removed = 0usize;
+
+        let indexed_users: Vec<String> = mgr.smembers(&node_users_key).await?;
+        for username in indexed_users {
+            if let Ok(user_key) = self.keyspace.user_nodes_key(&username) {
+                let count: usize = mgr.srem(&user_key, &clean_dead).await?;
+                removed += count;
+            }
+        }
+        let _: usize = mgr.del(&node_users_key).await?;
+
+        let scan_pattern = self.keyspace.user_nodes_scan_pattern();
+        let mut cursor: u64 = 0;
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        loop {
+            let (next_cursor, batch): (u64, Vec<String>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg(&scan_pattern)
+                .arg("COUNT")
+                .arg(100usize)
+                .query_async(&mut mgr)
+                .await?;
+            for key in batch {
+                if seen_keys.insert(key.clone()) {
+                    let count: usize = mgr.srem(&key, &clean_dead).await?;
+                    removed += count;
+                }
+            }
+            cursor = next_cursor;
+            if cursor == 0 {
+                break;
+            }
+        }
+
+        Ok(removed)
     }
 
     async fn subscribe_room(&self, room_id: u64) -> Result<bool, PubSubError> {
@@ -455,6 +504,11 @@ impl PubSubBackend for RedisPubSub {
             {
                 tracing::warn!(%username, error = %err, "failed to unregister user session from Redis during shutdown");
             }
+        }
+        if let Ok(node_users_key) = self.keyspace.node_users_key(self.node_id.as_ref())
+            && let Err(err) = mgr.del::<_, usize>(&node_users_key).await
+        {
+            tracing::warn!(node_id = %self.node_id, error = %err, "failed to delete node_users index from Redis during shutdown");
         }
 
         let (reply_tx, reply_rx) = oneshot::channel();
