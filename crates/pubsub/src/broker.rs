@@ -33,6 +33,10 @@ pub trait PubSubBackend: Send + Sync {
         stale_node_id: &str,
     ) -> Result<(), PubSubError>;
 
+    /// Purges all cluster user-session routing entries pointing to an expired `dead_node_id`,
+    /// returning the number of stale `username -> dead_node_id` mappings removed.
+    async fn cleanup_dead_node(&self, dead_node_id: &str) -> Result<usize, PubSubError>;
+
     /// Increments the local subscription ref-count for `room_id`, subscribing to its Redis channel on `0 -> 1`.
     ///
     /// Returns `true` when a new cluster subscription was established.

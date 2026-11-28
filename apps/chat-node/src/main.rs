@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use auth::JwtAuthenticator;
-use cluster::NodeInfo;
+use cluster::{ClusterMembership, NodeInfo, RedisClusterMembership};
 use config::Config;
 use pubsub::RedisPubSub;
 use server::Server;
@@ -72,11 +72,26 @@ async fn main() -> Result<()> {
         "Redis Pub/Sub broker connected"
     );
 
-    // TODO: Start Cluster
+    // Register node in Redis Cluster Membership
+    let cluster_membership =
+        RedisClusterMembership::connect(&config.redis, &config.cluster, node.clone())
+            .await
+            .context("failed to connect cluster membership")?;
+    cluster_membership
+        .register_self()
+        .await
+        .context("failed to register node in Redis cluster membership")?;
+    tracing::info!(
+        node_id = %node.node_id,
+        heartbeat_interval_secs = config.cluster.heartbeat_interval_secs,
+        node_ttl_secs = config.cluster.node_ttl_secs,
+        "Cluster membership registered"
+    );
 
     let server = Server::new(config.server, node, authenticator)
         .with_storage(Arc::new(pg_storage))
         .with_pubsub(Arc::new(redis_pubsub))
+        .with_cluster(Arc::new(cluster_membership))
         .with_room_history_limit(config.database.room_history_limit)
         .with_auth_timeout(Duration::from_secs(config.auth.auth_timeout_secs));
     server.run().await?;

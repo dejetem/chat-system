@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use auth::{Claims, JwtAuthenticator, Role};
-use cluster::NodeInfo;
+use cluster::{ClusterEvent, ClusterMembership, InMemoryClusterHub, NodeInfo};
 use config::ServerConfig;
 use protocol::{
     AckPayload, AuthFailedPayload, AuthOkPayload, AuthPayload, Frame, HEADER_SIZE, JoinRoomPayload,
@@ -32,14 +32,21 @@ struct TestServer {
 }
 
 async fn spawn_test_server() -> TestServer {
-    spawn_test_server_internal("test-node", None, storage::DEFAULT_HISTORY_LIMIT, None).await
+    spawn_test_server_internal(
+        "test-node",
+        None,
+        storage::DEFAULT_HISTORY_LIMIT,
+        None,
+        None,
+    )
+    .await
 }
 
 async fn spawn_test_server_with_storage(
     storage: Arc<dyn ChatStorage>,
     room_history_limit: usize,
 ) -> TestServer {
-    spawn_test_server_internal("test-node", Some(storage), room_history_limit, None).await
+    spawn_test_server_internal("test-node", Some(storage), room_history_limit, None, None).await
 }
 
 async fn spawn_cluster_node(
@@ -52,6 +59,23 @@ async fn spawn_cluster_node(
         Some(storage),
         storage::DEFAULT_HISTORY_LIMIT,
         Some(pubsub),
+        None,
+    )
+    .await
+}
+
+async fn spawn_cluster_node_with_membership(
+    node_id: &str,
+    storage: Arc<dyn ChatStorage>,
+    pubsub: Arc<dyn PubSubBackend>,
+    cluster: Arc<dyn ClusterMembership>,
+) -> TestServer {
+    spawn_test_server_internal(
+        node_id,
+        Some(storage),
+        storage::DEFAULT_HISTORY_LIMIT,
+        Some(pubsub),
+        Some(cluster),
     )
     .await
 }
@@ -61,6 +85,7 @@ async fn spawn_test_server_internal(
     storage: Option<Arc<dyn ChatStorage>>,
     room_history_limit: usize,
     pubsub: Option<Arc<dyn PubSubBackend>>,
+    cluster: Option<Arc<dyn ClusterMembership>>,
 ) -> TestServer {
     let config = ServerConfig {
         host: "127.0.0.1".to_string(),
@@ -79,6 +104,9 @@ async fn spawn_test_server_internal(
     }
     if let Some(pubsub) = pubsub {
         server = server.with_pubsub(pubsub);
+    }
+    if let Some(cluster) = cluster {
+        server = server.with_cluster(cluster);
     }
     let listener = server.bind().await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1144,4 +1172,140 @@ async fn tcp_cross_node_private_message_and_cluster_offline_fallback() {
     node2.shutdown_tx.send(()).unwrap();
     node1.server_handle.await.unwrap().unwrap();
     node2.server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tcp_cluster_node_discovery_heartbeat_and_dead_node_cleanup() {
+    let storage = Arc::new(InMemoryStorage::new());
+    let pubsub_hub = InMemoryPubSubHub::default();
+    let pubsub1 = Arc::new(pubsub_hub.node("node-1"));
+    let pubsub2 = Arc::new(pubsub_hub.node("node-2"));
+
+    let cluster_hub = InMemoryClusterHub::default();
+    let cluster1 = Arc::new(
+        cluster_hub
+            .register_node(
+                NodeInfo::new("node-1".to_string(), "eu-west-1".to_string(), 0),
+                Duration::from_millis(30),
+                Duration::from_millis(120),
+            )
+            .unwrap(),
+    );
+    let cluster2 = Arc::new(
+        cluster_hub
+            .register_node(
+                NodeInfo::new("node-2".to_string(), "us-east-1".to_string(), 0),
+                Duration::from_millis(30),
+                Duration::from_millis(120),
+            )
+            .unwrap(),
+    );
+
+    let mut events1 = cluster1.subscribe_events();
+
+    let node1 = spawn_cluster_node_with_membership(
+        "node-1",
+        storage.clone() as Arc<dyn ChatStorage>,
+        pubsub1.clone() as Arc<dyn PubSubBackend>,
+        cluster1.clone() as Arc<dyn ClusterMembership>,
+    )
+    .await;
+    let node2 = spawn_cluster_node_with_membership(
+        "node-2",
+        storage.clone() as Arc<dyn ChatStorage>,
+        pubsub2.clone() as Arc<dyn PubSubBackend>,
+        cluster2.clone() as Arc<dyn ClusterMembership>,
+    )
+    .await;
+
+    let (mut alice_reader, mut alice_writer) =
+        connect_authenticated_client(node1.addr, &node1.auth, "alice").await;
+    let (bob_reader, bob_writer) =
+        connect_authenticated_client(node2.addr, &node2.auth, "bob").await;
+
+    // Wait for heartbeats on both nodes to record real listener ports and active_connections == 1.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let discovered = cluster1.discover_nodes().await.unwrap();
+            if discovered.len() == 2
+                && discovered[0].port == node1.addr.port()
+                && discovered[1].port == node2.addr.port()
+                && discovered[0].active_connections == 1
+                && discovered[1].active_connections == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for cluster discovery and heartbeat active_connections update");
+
+    assert_eq!(
+        pubsub1.lookup_user_nodes("bob").await.unwrap(),
+        vec!["node-2".to_string()]
+    );
+
+    // Crash node-2 abruptly without deregistering or unregistering Bob's session.
+    node2.server_handle.abort();
+    pubsub_hub.simulate_node_crash_for_test("node-2");
+    drop((bob_writer, bob_reader));
+
+    // Wait for node-1's monitor to emit NodeExpired and proactively purge Bob's orphaned route.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut saw_expired = false;
+        loop {
+            while let Ok(ev) = events1.try_recv() {
+                if ev
+                    == (ClusterEvent::NodeExpired {
+                        node_id: "node-2".to_string(),
+                    })
+                {
+                    saw_expired = true;
+                }
+            }
+            let discovered = cluster1.discover_nodes().await.unwrap();
+            let bob_nodes = pubsub1.lookup_user_nodes("bob").await.unwrap();
+            if saw_expired
+                && discovered.len() == 1
+                && discovered[0].node_id == "node-1"
+                && bob_nodes.is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for dead-node expiry event and session cleanup");
+
+    // Subsequent DM to Bob queues cleanly offline and delivers when Bob reconnects to node-1.
+    let dm = PrivateMessagePayload {
+        recipient: "bob".to_string(),
+        message: "cipher-after-node2-crash".to_string(),
+    };
+    alice_writer
+        .write_frame(&Frame::new(Message::PrivateMessage(dm.clone())))
+        .await
+        .unwrap();
+    match alice_reader.read_frame().await.unwrap().unwrap().message {
+        Message::Ack(ack) => assert!(ack.message_id >= 1),
+        other => panic!("expected Ack, got {other:?}"),
+    }
+    assert_eq!(storage.offline_message_count("bob").await.unwrap(), 1);
+
+    let (mut bob_n1_reader, bob_n1_writer) =
+        connect_authenticated_client(node1.addr, &node1.auth, "bob").await;
+    assert_eq!(
+        bob_n1_reader.read_frame().await.unwrap().unwrap().message,
+        Message::PrivateMessage(dm)
+    );
+    assert_eq!(storage.offline_message_count("bob").await.unwrap(), 0);
+
+    drop((alice_writer, alice_reader, bob_n1_writer, bob_n1_reader));
+    wait_for_zero_connections(&node1.active_connections).await;
+
+    node1.shutdown_tx.send(()).unwrap();
+    node1.server_handle.await.unwrap().unwrap();
+    assert!(cluster1.discover_nodes().await.unwrap().is_empty());
 }

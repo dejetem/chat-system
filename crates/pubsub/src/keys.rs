@@ -34,6 +34,17 @@ impl KeySpace {
         let username = validate_segment(username, "username")?;
         Ok(format!("{}:user_nodes:{username}", self.prefix))
     }
+
+    /// Redis Set key indexing usernames with active sessions hosted on `node_id` (reverse map for cleanup).
+    pub fn node_users_key(&self, node_id: &str) -> Result<String, PubSubError> {
+        let node_id = validate_segment(node_id, "node_id")?;
+        Ok(format!("{}:node_users:{node_id}", self.prefix))
+    }
+
+    /// `SCAN MATCH` pattern matching every `{prefix}:user_nodes:*` key in this keyspace.
+    pub fn user_nodes_scan_pattern(&self) -> String {
+        format!("{}:user_nodes:*", self.prefix)
+    }
 }
 
 pub(crate) fn validate_segment(raw: &str, field: &str) -> Result<String, PubSubError> {
@@ -63,10 +74,16 @@ mod tests {
             "chat:node:node-east-1"
         );
         assert_eq!(ks.user_nodes_key("alice").unwrap(), "chat:user_nodes:alice");
+        assert_eq!(
+            ks.node_users_key("node-east-1").unwrap(),
+            "chat:node_users:node-east-1"
+        );
+        assert_eq!(ks.user_nodes_scan_pattern(), "chat:user_nodes:*");
 
         assert!(KeySpace::new("").is_err());
         assert!(KeySpace::new("chat\n").is_err());
         assert!(ks.node_channel("   ").is_err());
+        assert!(ks.node_users_key("").is_err());
         assert!(ks.user_nodes_key("alice\0").is_err());
     }
 }
