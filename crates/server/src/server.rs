@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use auth::Authenticator;
-use cluster::NodeInfo;
+use cluster::{ClusterMembership, NodeInfo};
 use config::ServerConfig;
 use protocol::{Frame, Message, PrivateMessagePayload, RoomMessagePayload};
 use pubsub::{PubSubBackend, PubSubEnvelope};
@@ -45,6 +45,7 @@ pub struct Server {
     session_registry: SessionRegistry,
     storage: Option<Arc<dyn ChatStorage>>,
     pubsub: Option<Arc<dyn PubSubBackend>>,
+    cluster: Option<Arc<dyn ClusterMembership>>,
     room_history_limit: usize,
     auth_timeout: Duration,
     active_connections: Arc<AtomicUsize>,
@@ -66,6 +67,7 @@ impl Server {
             session_registry,
             storage: None,
             pubsub: None,
+            cluster: None,
             room_history_limit: DEFAULT_HISTORY_LIMIT,
             auth_timeout: DEFAULT_AUTH_TIMEOUT,
             active_connections: Arc::new(AtomicUsize::new(0)),
@@ -122,6 +124,17 @@ impl Server {
         self.pubsub.as_ref()
     }
 
+    /// Attaches a [`ClusterMembership`] manager for registration, heartbeats, and dead-node reaping.
+    pub fn with_cluster(mut self, cluster: Arc<dyn ClusterMembership>) -> Self {
+        self.cluster = Some(cluster);
+        self
+    }
+
+    /// Returns a reference to the attached [`ClusterMembership`] manager, if configured.
+    pub fn cluster(&self) -> Option<&Arc<dyn ClusterMembership>> {
+        self.cluster.as_ref()
+    }
+
     /// Overrides the pre-authentication handshake timeout applied to accepted connections.
     pub fn with_auth_timeout(mut self, auth_timeout: Duration) -> Self {
         self.auth_timeout = auth_timeout;
@@ -175,6 +188,29 @@ impl Server {
         let (shutdown_tx, _) = watch::channel(false);
         let next_conn_id = AtomicU64::new(1);
         let mut tasks = JoinSet::new();
+
+        let cluster_handle: Option<JoinHandle<()>> = if let Some(cluster) = &self.cluster {
+            cluster.set_port(local_addr.port());
+            cluster
+                .register_self()
+                .await
+                .context("failed to register node in cluster membership")?;
+            tracing::info!(
+                node_id = %self.node.node_id,
+                port = local_addr.port(),
+                heartbeat_interval_ms = cluster.heartbeat_interval().as_millis(),
+                node_ttl_ms = cluster.node_ttl().as_millis(),
+                "registered node in cluster membership"
+            );
+            Some(tokio::spawn(run_cluster_monitor(
+                Arc::clone(cluster),
+                self.pubsub.clone(),
+                Arc::clone(&self.active_connections),
+                shutdown_tx.subscribe(),
+            )))
+        } else {
+            None
+        };
 
         let relay_handle: Option<JoinHandle<()>> = self.pubsub.as_ref().map(|pubsub| {
             let events_rx = pubsub.subscribe_events();
@@ -288,10 +324,20 @@ impl Server {
             tasks.shutdown().await;
         }
 
+        if let Some(handle) = cluster_handle
+            && let Err(err) = handle.await
+        {
+            tracing::warn!(error = %err, "cluster monitor task ended unexpectedly");
+        }
         if let Some(handle) = relay_handle
             && let Err(err) = handle.await
         {
             tracing::warn!(error = %err, "Pub/Sub relay task ended unexpectedly");
+        }
+        if let Some(cluster) = &self.cluster
+            && let Err(err) = cluster.deregister_self().await
+        {
+            tracing::warn!(node_id = %self.node.node_id, error = %err, "failed to deregister node from cluster cleanly");
         }
         if let Some(pubsub) = &self.pubsub
             && let Err(err) = pubsub.shutdown().await
@@ -301,6 +347,88 @@ impl Server {
 
         tracing::info!(node_id = %self.node.node_id, "TCP server shut down cleanly");
         Ok(())
+    }
+}
+
+async fn run_cluster_monitor(
+    cluster: Arc<dyn ClusterMembership>,
+    pubsub: Option<Arc<dyn PubSubBackend>>,
+    active_connections: Arc<AtomicUsize>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+
+    reap_and_cleanup(&cluster, pubsub.as_ref()).await;
+
+    let mut interval = tokio::time::interval(cluster.heartbeat_interval());
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval.tick().await;
+
+    loop {
+        tokio::select! {
+            changed_res = shutdown_rx.changed() => {
+                match changed_res {
+                    Ok(()) if *shutdown_rx.borrow() => break,
+                    Ok(()) => {}
+                    Err(_) => break,
+                }
+            }
+            _ = interval.tick() => {
+                let count = active_connections.load(Ordering::Relaxed);
+                if let Err(err) = cluster.refresh_heartbeat(count).await {
+                    tracing::warn!(
+                        node_id = %cluster.local_node().node_id,
+                        error = %err,
+                        "cluster heartbeat refresh failed"
+                    );
+                }
+                reap_and_cleanup(&cluster, pubsub.as_ref()).await;
+            }
+        }
+    }
+}
+
+async fn reap_and_cleanup(
+    cluster: &Arc<dyn ClusterMembership>,
+    pubsub: Option<&Arc<dyn PubSubBackend>>,
+) {
+    match cluster.reap_expired_nodes().await {
+        Ok(expired_nodes) => {
+            for dead_node_id in expired_nodes {
+                tracing::warn!(
+                    dead_node_id = %dead_node_id,
+                    reaper_node_id = %cluster.local_node().node_id,
+                    "detected expired cluster node"
+                );
+                if let Some(pubsub) = pubsub {
+                    match pubsub.cleanup_dead_node(&dead_node_id).await {
+                        Ok(cleaned_sessions) => {
+                            tracing::info!(
+                                dead_node_id = %dead_node_id,
+                                cleaned_sessions,
+                                "cleaned up session routing state for expired cluster node"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                dead_node_id = %dead_node_id,
+                                error = %err,
+                                "failed to clean up session routing state for expired cluster node"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                node_id = %cluster.local_node().node_id,
+                error = %err,
+                "cluster dead-node reaper check failed"
+            );
+        }
     }
 }
 
