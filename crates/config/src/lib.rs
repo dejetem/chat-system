@@ -75,6 +75,14 @@ impl Config {
             cluster: ClusterConfig {
                 node_id: env::var("NODE_ID").unwrap_or_else(|_| Uuid::new_v4().to_string()),
                 region: env::var("REGION").unwrap_or_else(|_| "local".into()),
+                heartbeat_interval_secs: non_empty_env("CLUSTER_HEARTBEAT_INTERVAL_SECS")
+                    .unwrap_or_else(|| "5".into())
+                    .parse()
+                    .expect("Invalid CLUSTER_HEARTBEAT_INTERVAL_SECS"),
+                node_ttl_secs: non_empty_env("CLUSTER_NODE_TTL_SECS")
+                    .unwrap_or_else(|| "15".into())
+                    .parse()
+                    .expect("Invalid CLUSTER_NODE_TTL_SECS"),
             },
 
             auth: AuthConfig {
