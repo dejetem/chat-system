@@ -26,6 +26,14 @@ pub enum Message {
     Ack(AckPayload),
 
     Error(ErrorPayload),
+
+    PresenceUpdate(PresenceUpdatePayload),
+
+    PresenceQuery(PresenceQueryPayload),
+
+    PresenceSubscribe(PresenceSubscribePayload),
+
+    TypingIndicator(TypingIndicatorPayload),
 }
 
 impl Message {
@@ -52,6 +60,14 @@ impl Message {
             Message::Ack(_) => AckPayload::TYPE,
 
             Message::Error(_) => ErrorPayload::TYPE,
+
+            Message::PresenceUpdate(_) => PresenceUpdatePayload::TYPE,
+
+            Message::PresenceQuery(_) => PresenceQueryPayload::TYPE,
+
+            Message::PresenceSubscribe(_) => PresenceSubscribePayload::TYPE,
+
+            Message::TypingIndicator(_) => TypingIndicatorPayload::TYPE,
         }
     }
 
@@ -78,6 +94,14 @@ impl Message {
             Message::Ack(payload) => payload.encode(buffer),
 
             Message::Error(payload) => payload.encode(buffer),
+
+            Message::PresenceUpdate(payload) => payload.encode(buffer),
+
+            Message::PresenceQuery(payload) => payload.encode(buffer),
+
+            Message::PresenceSubscribe(payload) => payload.encode(buffer),
+
+            Message::TypingIndicator(payload) => payload.encode(buffer),
         }
     }
 
@@ -107,6 +131,22 @@ impl Message {
             MessageType::Ack => Ok(Message::Ack(AckPayload::decode(cursor)?)),
 
             MessageType::Error => Ok(Message::Error(ErrorPayload::decode(cursor)?)),
+
+            MessageType::PresenceUpdate => Ok(Message::PresenceUpdate(
+                PresenceUpdatePayload::decode(cursor)?,
+            )),
+
+            MessageType::PresenceQuery => Ok(Message::PresenceQuery(PresenceQueryPayload::decode(
+                cursor,
+            )?)),
+
+            MessageType::PresenceSubscribe => Ok(Message::PresenceSubscribe(
+                PresenceSubscribePayload::decode(cursor)?,
+            )),
+
+            MessageType::TypingIndicator => Ok(Message::TypingIndicator(
+                TypingIndicatorPayload::decode(cursor)?,
+            )),
         }
     }
 }
