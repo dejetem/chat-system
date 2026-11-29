@@ -8,8 +8,9 @@ use cluster::{ClusterEvent, ClusterMembership, InMemoryClusterHub, NodeInfo};
 use config::ServerConfig;
 use protocol::{
     AckPayload, AuthFailedPayload, AuthOkPayload, AuthPayload, Frame, HEADER_SIZE, JoinRoomPayload,
-    LeaveRoomPayload, MAGIC, Message, MessageType, PingPayload, PongPayload, PrivateMessagePayload,
-    RoomMessagePayload, Version,
+    LeaveRoomPayload, MAGIC, Message, MessageType, PingPayload, PongPayload, PresenceQueryPayload,
+    PresenceSubscribePayload, PresenceUpdatePayload, PrivateMessagePayload, RoomMessagePayload,
+    TypingIndicatorPayload, TypingTarget, Version,
 };
 use pubsub::{InMemoryPubSubHub, PubSubBackend};
 use server::{
@@ -1308,4 +1309,322 @@ async fn tcp_cluster_node_discovery_heartbeat_and_dead_node_cleanup() {
     node1.shutdown_tx.send(()).unwrap();
     node1.server_handle.await.unwrap().unwrap();
     assert!(cluster1.discover_nodes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tcp_cross_node_presence_query_subscribe_multi_device_and_crash_offline() {
+    let storage = Arc::new(InMemoryStorage::new());
+    let pubsub_hub = InMemoryPubSubHub::default();
+    let pubsub1 = Arc::new(pubsub_hub.node("node-1"));
+    let pubsub2 = Arc::new(pubsub_hub.node("node-2"));
+    let pubsub3 = Arc::new(pubsub_hub.node("node-3"));
+
+    let cluster_hub = InMemoryClusterHub::default();
+    let cluster1 = Arc::new(
+        cluster_hub
+            .register_node(
+                NodeInfo::new("node-1".to_string(), "eu-west-1".to_string(), 0),
+                Duration::from_millis(30),
+                Duration::from_millis(120),
+            )
+            .unwrap(),
+    );
+    let cluster2 = Arc::new(
+        cluster_hub
+            .register_node(
+                NodeInfo::new("node-2".to_string(), "us-east-1".to_string(), 0),
+                Duration::from_millis(30),
+                Duration::from_millis(120),
+            )
+            .unwrap(),
+    );
+    let cluster3 = Arc::new(
+        cluster_hub
+            .register_node(
+                NodeInfo::new("node-3".to_string(), "ap-south-1".to_string(), 0),
+                Duration::from_millis(30),
+                Duration::from_millis(120),
+            )
+            .unwrap(),
+    );
+
+    let node1 = spawn_cluster_node_with_membership(
+        "node-1",
+        storage.clone() as Arc<dyn ChatStorage>,
+        pubsub1.clone() as Arc<dyn PubSubBackend>,
+        cluster1.clone() as Arc<dyn ClusterMembership>,
+    )
+    .await;
+    let node2 = spawn_cluster_node_with_membership(
+        "node-2",
+        storage.clone() as Arc<dyn ChatStorage>,
+        pubsub2.clone() as Arc<dyn PubSubBackend>,
+        cluster2.clone() as Arc<dyn ClusterMembership>,
+    )
+    .await;
+    let node3 = spawn_cluster_node_with_membership(
+        "node-3",
+        storage.clone() as Arc<dyn ChatStorage>,
+        pubsub3.clone() as Arc<dyn PubSubBackend>,
+        cluster3.clone() as Arc<dyn ClusterMembership>,
+    )
+    .await;
+
+    let (mut alice_reader, mut alice_writer) =
+        connect_authenticated_client(node1.addr, &node1.auth, "alice").await;
+
+    // 1. Alice on node-1 subscribes to Bob's presence -> gets Ack + initial offline snapshot.
+    alice_writer
+        .write_frame(&Frame::new(Message::PresenceSubscribe(
+            PresenceSubscribePayload {
+                username: "bob".to_string(),
+                subscribe: true,
+            },
+        )))
+        .await
+        .unwrap();
+    assert!(matches!(
+        alice_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(_)
+    ));
+    assert_eq!(
+        alice_reader.read_frame().await.unwrap().unwrap().message,
+        Message::PresenceUpdate(PresenceUpdatePayload {
+            username: "bob".to_string(),
+            online: false,
+            node_id: String::new(),
+        })
+    );
+    assert!(pubsub_hub.is_node_subscribed_to_presence("node-1", "bob"));
+
+    // 2. Bob connects Device 1 on node-2 -> Alice receives pushed online PresenceUpdate.
+    let (bob1_reader, bob1_writer) =
+        connect_authenticated_client(node2.addr, &node2.auth, "bob").await;
+    assert_eq!(
+        alice_reader.read_frame().await.unwrap().unwrap().message,
+        Message::PresenceUpdate(PresenceUpdatePayload {
+            username: "bob".to_string(),
+            online: true,
+            node_id: "node-2".to_string(),
+        })
+    );
+
+    // 3. Alice queries Bob -> confirms online on node-2.
+    alice_writer
+        .write_frame(&Frame::new(Message::PresenceQuery(PresenceQueryPayload {
+            username: "bob".to_string(),
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_reader.read_frame().await.unwrap().unwrap().message,
+        Message::PresenceUpdate(PresenceUpdatePayload {
+            username: "bob".to_string(),
+            online: true,
+            node_id: "node-2".to_string(),
+        })
+    );
+
+    // 4. Bob connects Device 2 on node-3 -> no duplicate online push; disconnecting Device 1 fails over cleanly.
+    let (bob2_reader, bob2_writer) =
+        connect_authenticated_client(node3.addr, &node3.auth, "bob").await;
+    drop((bob1_writer, bob1_reader));
+    wait_for_zero_connections(&node2.active_connections).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while pubsub1.lookup_user_nodes("bob").await.unwrap() != vec!["node-3".to_string()] {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for bob failover to node-3");
+
+    alice_writer
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
+    );
+
+    alice_writer
+        .write_frame(&Frame::new(Message::PresenceQuery(PresenceQueryPayload {
+            username: "bob".to_string(),
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_reader.read_frame().await.unwrap().unwrap().message,
+        Message::PresenceUpdate(PresenceUpdatePayload {
+            username: "bob".to_string(),
+            online: true,
+            node_id: "node-3".to_string(),
+        })
+    );
+
+    // 5. Crash node-3 abruptly -> node-1 reaper purges node-3 and pushes offline PresenceUpdate to Alice!
+    node3.server_handle.abort();
+    pubsub_hub.simulate_node_crash_for_test("node-3");
+    drop((bob2_writer, bob2_reader));
+
+    let offline_frame = tokio::time::timeout(Duration::from_secs(3), alice_reader.read_frame())
+        .await
+        .expect("timed out waiting for crash-induced offline PresenceUpdate")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        offline_frame.message,
+        Message::PresenceUpdate(PresenceUpdatePayload {
+            username: "bob".to_string(),
+            online: false,
+            node_id: String::new(),
+        })
+    );
+
+    // 6. Unsubscribe presence removes Redis watch on node-1.
+    alice_writer
+        .write_frame(&Frame::new(Message::PresenceSubscribe(
+            PresenceSubscribePayload {
+                username: "bob".to_string(),
+                subscribe: false,
+            },
+        )))
+        .await
+        .unwrap();
+    assert!(matches!(
+        alice_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(_)
+    ));
+    assert!(!pubsub_hub.is_node_subscribed_to_presence("node-1", "bob"));
+
+    drop((alice_writer, alice_reader));
+    wait_for_zero_connections(&node1.active_connections).await;
+
+    node1.shutdown_tx.send(()).unwrap();
+    node2.shutdown_tx.send(()).unwrap();
+    node1.server_handle.await.unwrap().unwrap();
+    node2.server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tcp_cross_node_ephemeral_room_and_direct_typing_indicators() {
+    let storage = Arc::new(InMemoryStorage::new());
+    let hub = InMemoryPubSubHub::default();
+    let pubsub1 = Arc::new(hub.node("node-1"));
+    let pubsub2 = Arc::new(hub.node("node-2"));
+
+    let node1 = spawn_cluster_node(
+        "node-1",
+        storage.clone() as Arc<dyn ChatStorage>,
+        pubsub1.clone() as Arc<dyn PubSubBackend>,
+    )
+    .await;
+    let node2 = spawn_cluster_node(
+        "node-2",
+        storage.clone() as Arc<dyn ChatStorage>,
+        pubsub2.clone() as Arc<dyn PubSubBackend>,
+    )
+    .await;
+
+    let (mut alice_reader, mut alice_writer) =
+        connect_authenticated_client(node1.addr, &node1.auth, "alice").await;
+    let (mut bob_reader, mut bob_writer) =
+        connect_authenticated_client(node2.addr, &node2.auth, "bob").await;
+    let (mut carol_reader, mut carol_writer) =
+        connect_authenticated_client(node2.addr, &node2.auth, "carol").await;
+
+    // Alice & Bob join room 77; Carol joins room 88.
+    for (r, w, room_id) in [
+        (&mut alice_reader, &mut alice_writer, 77u64),
+        (&mut bob_reader, &mut bob_writer, 77u64),
+        (&mut carol_reader, &mut carol_writer, 88u64),
+    ] {
+        w.write_frame(&Frame::new(Message::JoinRoom(JoinRoomPayload { room_id })))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.read_frame().await.unwrap().unwrap().message,
+            Message::Ack(AckPayload {
+                message_id: room_id
+            })
+        );
+    }
+
+    // Alice sends a room typing indicator with a spoofed username -> server stamps verified "alice".
+    alice_writer
+        .write_frame(&Frame::new(Message::TypingIndicator(
+            TypingIndicatorPayload {
+                username: "mallory".to_string(),
+                target: TypingTarget::Room(77),
+                is_typing: true,
+            },
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_reader.read_frame().await.unwrap().unwrap().message,
+        Message::TypingIndicator(TypingIndicatorPayload {
+            username: "alice".to_string(),
+            target: TypingTarget::Room(77),
+            is_typing: true,
+        })
+    );
+
+    // Ensure Alice receives no self-echo and Carol (room 88) stays isolated.
+    alice_writer
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
+    );
+    carol_writer
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        carol_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
+    );
+
+    // Bob sends a cross-node direct typing indicator -> reaches Alice on node-1.
+    bob_writer
+        .write_frame(&Frame::new(Message::TypingIndicator(
+            TypingIndicatorPayload {
+                username: "bob".to_string(),
+                target: TypingTarget::Direct("alice".to_string()),
+                is_typing: false,
+            },
+        )))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_reader.read_frame().await.unwrap().unwrap().message,
+        Message::TypingIndicator(TypingIndicatorPayload {
+            username: "bob".to_string(),
+            target: TypingTarget::Direct("alice".to_string()),
+            is_typing: false,
+        })
+    );
+
+    // Confirm typing events never touched PostgreSQL / InMemoryStorage.
+    assert!(storage.all_messages().is_empty());
+    assert_eq!(storage.offline_message_count("alice").await.unwrap(), 0);
+
+    drop((
+        alice_writer,
+        alice_reader,
+        bob_writer,
+        bob_reader,
+        carol_writer,
+        carol_reader,
+    ));
+    wait_for_zero_connections(&node1.active_connections).await;
+    wait_for_zero_connections(&node2.active_connections).await;
+
+    node1.shutdown_tx.send(()).unwrap();
+    node2.shutdown_tx.send(()).unwrap();
+    node1.server_handle.await.unwrap().unwrap();
+    node2.server_handle.await.unwrap().unwrap();
 }
