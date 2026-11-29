@@ -1,6 +1,7 @@
 pub mod connection;
 pub mod error;
 pub mod framed;
+pub mod presence;
 pub mod room;
 pub mod server;
 pub mod session;
@@ -13,6 +14,7 @@ pub use error::{
     ERR_NOT_IMPLEMENTED, ERR_PROTOCOL_ERROR, ERR_UNAUTHORIZED,
 };
 pub use framed::{FrameReader, FrameWriter};
+pub use presence::PresenceManager;
 pub use room::{BroadcastOutcome, RoomId, RoomManager};
 pub use server::Server;
 pub use session::{DirectDelivery, RegisterOutcome, SessionRegistry, UnregisterOutcome};

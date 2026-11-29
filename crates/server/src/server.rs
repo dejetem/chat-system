@@ -7,7 +7,9 @@ use anyhow::Context;
 use auth::Authenticator;
 use cluster::{ClusterMembership, NodeInfo};
 use config::ServerConfig;
-use protocol::{Frame, Message, PrivateMessagePayload, RoomMessagePayload};
+use protocol::{
+    Frame, Message, PrivateMessagePayload, RoomMessagePayload, TypingIndicatorPayload, TypingTarget,
+};
 use pubsub::{PubSubBackend, PubSubEnvelope};
 use storage::{ChatStorage, DEFAULT_HISTORY_LIMIT};
 use tokio::net::TcpListener;
@@ -15,6 +17,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::connection::{Connection, ConnectionId, DEFAULT_AUTH_TIMEOUT};
+use crate::presence::PresenceManager;
 use crate::room::RoomManager;
 use crate::session::SessionRegistry;
 
@@ -43,6 +46,7 @@ pub struct Server {
     authenticator: Arc<dyn Authenticator>,
     room_manager: RoomManager,
     session_registry: SessionRegistry,
+    presence_manager: PresenceManager,
     storage: Option<Arc<dyn ChatStorage>>,
     pubsub: Option<Arc<dyn PubSubBackend>>,
     cluster: Option<Arc<dyn ClusterMembership>>,
@@ -65,6 +69,7 @@ impl Server {
             authenticator,
             room_manager: RoomManager::new(),
             session_registry,
+            presence_manager: PresenceManager::new(),
             storage: None,
             pubsub: None,
             cluster: None,
@@ -94,6 +99,17 @@ impl Server {
     /// Returns a reference to the server's [`SessionRegistry`].
     pub fn session_registry(&self) -> &SessionRegistry {
         &self.session_registry
+    }
+
+    /// Replaces the [`PresenceManager`] used by connections accepted by this server.
+    pub fn with_presence_manager(mut self, presence_manager: PresenceManager) -> Self {
+        self.presence_manager = presence_manager;
+        self
+    }
+
+    /// Returns a reference to the server's [`PresenceManager`].
+    pub fn presence_manager(&self) -> &PresenceManager {
+        &self.presence_manager
     }
 
     /// Attaches a persistent [`ChatStorage`] backend used by accepted connections.
@@ -217,11 +233,13 @@ impl Server {
             let local_node_id = pubsub.node_id().to_string();
             let room_manager = self.room_manager.clone();
             let session_registry = self.session_registry.clone();
+            let presence_manager = self.presence_manager.clone();
             let relay_shutdown = shutdown_tx.subscribe();
             tokio::spawn(run_pubsub_relay(
                 local_node_id,
                 room_manager,
                 session_registry,
+                presence_manager,
                 events_rx,
                 relay_shutdown,
             ))
@@ -252,6 +270,7 @@ impl Server {
                             let authenticator = Arc::clone(&self.authenticator);
                             let room_manager = self.room_manager.clone();
                             let session_registry = self.session_registry.clone();
+                            let presence_manager = self.presence_manager.clone();
                             let storage = self.storage.clone();
                             let pubsub = self.pubsub.clone();
                             let room_history_limit = self.room_history_limit;
@@ -268,6 +287,7 @@ impl Server {
                                     room_manager,
                                     session_registry,
                                 )
+                                .with_presence_manager(presence_manager)
                                 .with_auth_timeout(auth_timeout)
                                 .with_room_history_limit(room_history_limit);
                                 if let Some(storage) = storage {
@@ -436,6 +456,7 @@ async fn run_pubsub_relay(
     local_node_id: String,
     room_manager: RoomManager,
     session_registry: SessionRegistry,
+    presence_manager: PresenceManager,
     mut events_rx: broadcast::Receiver<PubSubEnvelope>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -481,6 +502,50 @@ async fn run_pubsub_relay(
                         session_registry
                             .send_to_user(&recipient_username, frame, None)
                             .await;
+                    }
+                    Ok(PubSubEnvelope::PresenceUpdate {
+                        username,
+                        online,
+                        node_id,
+                        ..
+                    }) => {
+                        presence_manager
+                            .broadcast_update(&username, online, node_id.as_deref().unwrap_or(""))
+                            .await;
+                    }
+                    Ok(PubSubEnvelope::TypingIndicator {
+                        origin_node_id,
+                        username,
+                        room_id,
+                        recipient_username,
+                        target_node_id,
+                        is_typing,
+                    }) => {
+                        if let Some(room_id) = room_id {
+                            if origin_node_id == local_node_id {
+                                continue;
+                            }
+                            let frame = Frame::new(Message::TypingIndicator(TypingIndicatorPayload {
+                                username,
+                                target: TypingTarget::Room(room_id),
+                                is_typing,
+                            }));
+                            room_manager.broadcast(room_id, frame, None).await;
+                        } else if let (Some(recipient), Some(target_node)) =
+                            (recipient_username, target_node_id)
+                        {
+                            if target_node != local_node_id {
+                                continue;
+                            }
+                            let frame = Frame::new(Message::TypingIndicator(TypingIndicatorPayload {
+                                username,
+                                target: TypingTarget::Direct(recipient.clone()),
+                                is_typing,
+                            }));
+                            session_registry
+                                .send_to_user(&recipient, frame, None)
+                                .await;
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(

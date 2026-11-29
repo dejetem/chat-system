@@ -6,7 +6,8 @@ use std::time::Duration;
 use auth::{AuthenticatedUser, Authenticator};
 use protocol::{
     AckPayload, AuthFailedPayload, AuthOkPayload, ErrorPayload, Frame, Message, PongPayload,
-    PrivateMessagePayload, ProtocolError, RoomMessagePayload,
+    PresenceUpdatePayload, PrivateMessagePayload, ProtocolError, RoomMessagePayload,
+    TypingIndicatorPayload, TypingTarget,
 };
 use pubsub::{PubSubBackend, PubSubEnvelope, PubSubError};
 use storage::{
@@ -21,6 +22,7 @@ use crate::error::{
     ERR_PROTOCOL_ERROR, ERR_UNAUTHORIZED,
 };
 use crate::framed::{FrameReader, FrameWriter};
+use crate::presence::PresenceManager;
 use crate::room::RoomManager;
 use crate::session::{DirectDelivery, SessionRegistry};
 
@@ -131,6 +133,7 @@ pub struct Connection<R, W> {
     authenticator: Arc<dyn Authenticator>,
     room_manager: RoomManager,
     session_registry: SessionRegistry,
+    presence_manager: PresenceManager,
     storage: Option<Arc<dyn ChatStorage>>,
     pubsub: Option<Arc<dyn PubSubBackend>>,
     room_history_limit: usize,
@@ -140,6 +143,7 @@ pub struct Connection<R, W> {
 impl<R, W> Drop for Connection<R, W> {
     fn drop(&mut self) {
         self.room_manager.remove_connection(self.id);
+        self.presence_manager.remove_connection(self.id);
         self.session_registry.remove_connection(self.id);
     }
 }
@@ -177,6 +181,7 @@ where
             authenticator,
             room_manager,
             session_registry,
+            presence_manager: PresenceManager::new(),
             storage: None,
             pubsub: None,
             room_history_limit: DEFAULT_HISTORY_LIMIT,
@@ -187,6 +192,12 @@ where
     /// Overrides the pre-authentication handshake timeout for this connection.
     pub fn with_auth_timeout(mut self, auth_timeout: Duration) -> Self {
         self.auth_timeout = auth_timeout;
+        self
+    }
+
+    /// Attaches a shared [`PresenceManager`] for tracking presence subscriptions on this node.
+    pub fn with_presence_manager(mut self, presence_manager: PresenceManager) -> Self {
+        self.presence_manager = presence_manager;
         self
     }
 
@@ -222,6 +233,7 @@ where
     pub async fn run(&mut self, shutdown_rx: watch::Receiver<bool>) -> Result<(), ConnectionError> {
         let result = self.run_loop(shutdown_rx).await;
         let left_rooms = self.room_manager.remove_connection_rooms(self.id);
+        let watched_users = self.presence_manager.remove_connection_targets(self.id);
         let session_removed = self.session_registry.remove_connection(self.id);
 
         if let Some(pubsub) = self.pubsub.clone() {
@@ -235,6 +247,16 @@ where
                     );
                 }
             }
+            for target in &watched_users {
+                if let Err(err) = pubsub.unsubscribe_presence(target).await {
+                    tracing::warn!(
+                        connection_id = %self.id,
+                        %target,
+                        error = %err,
+                        "failed to unsubscribe presence from Pub/Sub on disconnect"
+                    );
+                }
+            }
             if let Some(unreg) = &session_removed
                 && let Err(err) = pubsub.unregister_user_session(&unreg.username).await
             {
@@ -245,6 +267,12 @@ where
                     "failed to unregister user session from Pub/Sub on disconnect"
                 );
             }
+        } else if let Some(unreg) = &session_removed
+            && unreg.remaining_local_sessions == 0
+        {
+            self.presence_manager
+                .broadcast_update(&unreg.username, false, "")
+                .await;
         }
 
         if !left_rooms.is_empty() {
@@ -425,6 +453,52 @@ where
         }
     }
 
+    async fn validate_username_input(
+        &mut self,
+        raw: &str,
+        field: &str,
+    ) -> Result<Option<String>, ConnectionError> {
+        if raw.chars().any(char::is_control) {
+            self.send_error(
+                ERR_BAD_REQUEST,
+                format!("{field} cannot contain control characters"),
+            )
+            .await?;
+            return Ok(None);
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.send_error(ERR_BAD_REQUEST, format!("{field} cannot be empty"))
+                .await?;
+            return Ok(None);
+        }
+        Ok(Some(trimmed.to_string()))
+    }
+
+    async fn resolve_presence_update(
+        &self,
+        target: &str,
+    ) -> Result<PresenceUpdatePayload, PubSubError> {
+        if let Some(pubsub) = &self.pubsub {
+            let status = pubsub.query_presence(target).await?;
+            return Ok(PresenceUpdatePayload {
+                username: status.username,
+                online: status.online,
+                node_id: status.node_id.unwrap_or_default(),
+            });
+        }
+        let online = self.session_registry.is_online(target);
+        Ok(PresenceUpdatePayload {
+            username: target.to_string(),
+            online,
+            node_id: if online {
+                self.session_registry.node_id().to_string()
+            } else {
+                String::new()
+            },
+        })
+    }
+
     async fn handle_frame(&mut self, frame: Frame) -> Result<bool, ConnectionError> {
         match frame.message {
             Message::Ping(_) => {
@@ -478,6 +552,12 @@ where
                         );
                         self.state = ConnectionState::Authenticated(user);
                         self.send_message(Message::AuthOk(AuthOkPayload)).await?;
+
+                        if self.pubsub.is_none() && reg.first_local_session {
+                            self.presence_manager
+                                .broadcast_update(&username, true, self.session_registry.node_id())
+                                .await;
+                        }
 
                         if let Some(storage) = self.storage.clone() {
                             match storage.flush_offline_messages(&username).await {
@@ -875,7 +955,206 @@ where
                 }
                 Ok(true)
             }
-            Message::AuthOk(_) | Message::AuthFailed(_) | Message::Ack(_) | Message::Error(_) => {
+            Message::PresenceQuery(payload) => {
+                if !self.state.is_authenticated() {
+                    self.send_error(ERR_UNAUTHORIZED, "authentication required")
+                        .await?;
+                    return Ok(true);
+                }
+
+                let Some(target) = self
+                    .validate_username_input(&payload.username, "target username")
+                    .await?
+                else {
+                    return Ok(true);
+                };
+
+                match self.resolve_presence_update(&target).await {
+                    Ok(update) => {
+                        self.send_message(Message::PresenceUpdate(update)).await?;
+                    }
+                    Err(err) => {
+                        self.send_pubsub_error("query_presence", err).await?;
+                    }
+                }
+                Ok(true)
+            }
+            Message::PresenceSubscribe(payload) => {
+                if !self.state.is_authenticated() {
+                    self.send_error(ERR_UNAUTHORIZED, "authentication required")
+                        .await?;
+                    return Ok(true);
+                }
+
+                let Some(target) = self
+                    .validate_username_input(&payload.username, "target username")
+                    .await?
+                else {
+                    return Ok(true);
+                };
+
+                if payload.subscribe {
+                    let newly_watched = self.presence_manager.subscribe(&target, self.handle());
+                    if newly_watched
+                        && let Some(pubsub) = self.pubsub.clone()
+                        && let Err(err) = pubsub.subscribe_presence(&target).await
+                    {
+                        self.presence_manager.unsubscribe(&target, self.id);
+                        self.send_pubsub_error("subscribe_presence", err).await?;
+                        return Ok(true);
+                    }
+
+                    let snapshot = match self.resolve_presence_update(&target).await {
+                        Ok(update) => update,
+                        Err(err) => {
+                            self.send_pubsub_error("query_presence", err).await?;
+                            return Ok(true);
+                        }
+                    };
+                    self.send_message(Message::Ack(AckPayload { message_id: 0 }))
+                        .await?;
+                    self.send_message(Message::PresenceUpdate(snapshot)).await?;
+                } else {
+                    if !self.presence_manager.unsubscribe(&target, self.id) {
+                        self.send_error(
+                            ERR_BAD_REQUEST,
+                            format!("not subscribed to presence for '{target}'"),
+                        )
+                        .await?;
+                        return Ok(true);
+                    }
+                    if let Some(pubsub) = self.pubsub.clone()
+                        && let Err(err) = pubsub.unsubscribe_presence(&target).await
+                    {
+                        tracing::warn!(
+                            connection_id = %self.id,
+                            %target,
+                            error = %err,
+                            "failed to unsubscribe presence from Pub/Sub"
+                        );
+                    }
+                    self.send_message(Message::Ack(AckPayload { message_id: 0 }))
+                        .await?;
+                }
+                Ok(true)
+            }
+            Message::TypingIndicator(payload) => {
+                if !self.state.is_authenticated() {
+                    self.send_error(ERR_UNAUTHORIZED, "authentication required")
+                        .await?;
+                    return Ok(true);
+                }
+
+                let sender_username = self.state.username().unwrap_or_default().to_string();
+                let is_typing = payload.is_typing;
+
+                match payload.target {
+                    TypingTarget::Room(room_id) => {
+                        if !self.room_manager.is_subscribed(room_id, self.id) {
+                            self.send_error(
+                                ERR_FORBIDDEN,
+                                format!("not subscribed to room {room_id}"),
+                            )
+                            .await?;
+                            return Ok(true);
+                        }
+                        let outbound = TypingIndicatorPayload {
+                            username: sender_username.clone(),
+                            target: TypingTarget::Room(room_id),
+                            is_typing,
+                        };
+                        self.room_manager
+                            .broadcast(
+                                room_id,
+                                Frame::new(Message::TypingIndicator(outbound)),
+                                Some(self.id),
+                            )
+                            .await;
+
+                        if let Some(pubsub) = self.pubsub.clone() {
+                            let envelope = PubSubEnvelope::TypingIndicator {
+                                origin_node_id: pubsub.node_id().to_string(),
+                                username: sender_username,
+                                room_id: Some(room_id),
+                                recipient_username: None,
+                                target_node_id: None,
+                                is_typing,
+                            };
+                            if let Err(err) = pubsub.publish_typing(&envelope).await {
+                                tracing::warn!(
+                                    connection_id = %self.id,
+                                    room_id,
+                                    error = %err,
+                                    "failed to publish ephemeral room typing indicator"
+                                );
+                            }
+                        }
+                    }
+                    TypingTarget::Direct(raw_recipient) => {
+                        let Some(recipient) = self
+                            .validate_username_input(&raw_recipient, "recipient username")
+                            .await?
+                        else {
+                            return Ok(true);
+                        };
+                        let outbound = TypingIndicatorPayload {
+                            username: sender_username.clone(),
+                            target: TypingTarget::Direct(recipient.clone()),
+                            is_typing,
+                        };
+                        self.session_registry
+                            .send_to_user(
+                                &recipient,
+                                Frame::new(Message::TypingIndicator(outbound)),
+                                Some(self.id),
+                            )
+                            .await;
+
+                        if let Some(pubsub) = self.pubsub.clone() {
+                            match pubsub.lookup_user_nodes(&recipient).await {
+                                Ok(nodes) => {
+                                    let local_node_id = pubsub.node_id().to_string();
+                                    for target_node in nodes {
+                                        if target_node == local_node_id {
+                                            continue;
+                                        }
+                                        let envelope = PubSubEnvelope::TypingIndicator {
+                                            origin_node_id: local_node_id.clone(),
+                                            username: sender_username.clone(),
+                                            room_id: None,
+                                            recipient_username: Some(recipient.clone()),
+                                            target_node_id: Some(target_node),
+                                            is_typing,
+                                        };
+                                        if let Err(err) = pubsub.publish_typing(&envelope).await {
+                                            tracing::warn!(
+                                                connection_id = %self.id,
+                                                %recipient,
+                                                error = %err,
+                                                "failed to publish ephemeral direct typing indicator"
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        connection_id = %self.id,
+                                        %recipient,
+                                        error = %err,
+                                        "failed to look up remote nodes for typing indicator"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            Message::AuthOk(_)
+            | Message::AuthFailed(_)
+            | Message::Ack(_)
+            | Message::Error(_)
+            | Message::PresenceUpdate(_) => {
                 self.send_error(ERR_BAD_REQUEST, "unexpected client message type")
                     .await?;
                 Ok(true)
@@ -894,7 +1173,9 @@ mod tests {
     use protocol::{
         AckPayload, AuthFailedPayload, AuthOkPayload, AuthPayload, ErrorPayload, Frame,
         JoinRoomPayload, LeaveRoomPayload, MAGIC, Message, MessageType, PingPayload, PongPayload,
-        PrivateMessagePayload, ProtocolError, RoomMessagePayload, Version,
+        PresenceQueryPayload, PresenceSubscribePayload, PresenceUpdatePayload,
+        PrivateMessagePayload, ProtocolError, RoomMessagePayload, TypingIndicatorPayload,
+        TypingTarget, Version,
     };
     use pubsub::{InMemoryPubSubHub, PubSubBackend, PubSubEnvelope};
     use storage::{ChatStorage, InMemoryStorage};
@@ -907,6 +1188,7 @@ mod tests {
         ERR_UNAUTHORIZED,
     };
     use crate::framed::{FrameReader, FrameWriter};
+    use crate::presence::PresenceManager;
     use crate::room::RoomManager;
     use crate::session::SessionRegistry;
 
@@ -2339,5 +2621,219 @@ mod tests {
         drop((alice_writer, alice_reader));
         alice.join.await.unwrap().unwrap();
         assert!(!hub.is_node_subscribed_to_room("node-1", 30));
+    }
+
+    #[tokio::test]
+    async fn single_node_presence_query_subscribe_and_typing_indicators() {
+        let auth = test_authenticator();
+        let room_manager = RoomManager::new();
+        let session_registry = SessionRegistry::for_node("solo-node");
+        let presence_manager = PresenceManager::new();
+
+        let (alice_client, alice_server) = duplex(4096);
+        let (alice_cr, alice_cw) = tokio::io::split(alice_client);
+        let (alice_sr, alice_sw) = tokio::io::split(alice_server);
+        let mut alice_conn = Connection::new(
+            ConnectionId(1),
+            test_addr(),
+            alice_sr,
+            alice_sw,
+            Arc::clone(&auth) as Arc<dyn Authenticator>,
+            room_manager.clone(),
+            session_registry.clone(),
+        )
+        .with_presence_manager(presence_manager.clone());
+        let (alice_tx, alice_rx) = watch::channel(false);
+        let alice_join = tokio::spawn(async move {
+            alice_conn.run(alice_rx).await?;
+            Ok::<_, ConnectionError>(alice_conn.state().clone())
+        });
+        let mut alice_writer = FrameWriter::new(alice_cw);
+        let mut alice_reader = FrameReader::new(alice_cr);
+
+        let alice_token = auth
+            .issue_token("alice", Role::User, Duration::from_secs(60))
+            .unwrap();
+        alice_writer
+            .write_frame(&Frame::new(Message::Auth(AuthPayload {
+                username: "alice".to_string(),
+                token: alice_token,
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            alice_reader.read_frame().await.unwrap().unwrap().message,
+            Message::AuthOk(AuthOkPayload)
+        );
+
+        // Alice watches Bob while offline, receives Ack + offline snapshot.
+        alice_writer
+            .write_frame(&Frame::new(Message::PresenceSubscribe(
+                PresenceSubscribePayload {
+                    username: "bob".to_string(),
+                    subscribe: true,
+                },
+            )))
+            .await
+            .unwrap();
+        assert!(matches!(
+            alice_reader.read_frame().await.unwrap().unwrap().message,
+            Message::Ack(_)
+        ));
+        assert_eq!(
+            alice_reader.read_frame().await.unwrap().unwrap().message,
+            Message::PresenceUpdate(PresenceUpdatePayload {
+                username: "bob".to_string(),
+                online: false,
+                node_id: String::new(),
+            })
+        );
+
+        // Bob connects -> Alice gets live online PresenceUpdate.
+        let (bob_client, bob_server) = duplex(4096);
+        let (bob_cr, bob_cw) = tokio::io::split(bob_client);
+        let (bob_sr, bob_sw) = tokio::io::split(bob_server);
+        let mut bob_conn = Connection::new(
+            ConnectionId(2),
+            test_addr(),
+            bob_sr,
+            bob_sw,
+            Arc::clone(&auth) as Arc<dyn Authenticator>,
+            room_manager.clone(),
+            session_registry.clone(),
+        )
+        .with_presence_manager(presence_manager.clone());
+        let (_bob_tx, bob_rx) = watch::channel(false);
+        let bob_join = tokio::spawn(async move {
+            bob_conn.run(bob_rx).await?;
+            Ok::<_, ConnectionError>(bob_conn.state().clone())
+        });
+        let mut bob_writer = FrameWriter::new(bob_cw);
+        let mut bob_reader = FrameReader::new(bob_cr);
+
+        let bob_token = auth
+            .issue_token("bob", Role::User, Duration::from_secs(60))
+            .unwrap();
+        bob_writer
+            .write_frame(&Frame::new(Message::Auth(AuthPayload {
+                username: "bob".to_string(),
+                token: bob_token,
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_reader.read_frame().await.unwrap().unwrap().message,
+            Message::AuthOk(AuthOkPayload)
+        );
+        assert_eq!(
+            alice_reader.read_frame().await.unwrap().unwrap().message,
+            Message::PresenceUpdate(PresenceUpdatePayload {
+                username: "bob".to_string(),
+                online: true,
+                node_id: "solo-node".to_string(),
+            })
+        );
+
+        // PresenceQuery returns current online state.
+        alice_writer
+            .write_frame(&Frame::new(Message::PresenceQuery(PresenceQueryPayload {
+                username: "bob".to_string(),
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            alice_reader.read_frame().await.unwrap().unwrap().message,
+            Message::PresenceUpdate(PresenceUpdatePayload {
+                username: "bob".to_string(),
+                online: true,
+                node_id: "solo-node".to_string(),
+            })
+        );
+
+        // Typing before joining room fails with 403; after joining delivers stamped username.
+        alice_writer
+            .write_frame(&Frame::new(Message::TypingIndicator(
+                TypingIndicatorPayload {
+                    username: "alice".to_string(),
+                    target: TypingTarget::Room(5),
+                    is_typing: true,
+                },
+            )))
+            .await
+            .unwrap();
+        match alice_reader.read_frame().await.unwrap().unwrap().message {
+            Message::Error(err) => assert_eq!(err.code, ERR_FORBIDDEN),
+            other => panic!("expected 403 Forbidden, got {other:?}"),
+        }
+
+        for (w, r) in [
+            (&mut alice_writer, &mut alice_reader),
+            (&mut bob_writer, &mut bob_reader),
+        ] {
+            w.write_frame(&Frame::new(Message::JoinRoom(JoinRoomPayload {
+                room_id: 5,
+            })))
+            .await
+            .unwrap();
+            assert_eq!(
+                r.read_frame().await.unwrap().unwrap().message,
+                Message::Ack(AckPayload { message_id: 5 })
+            );
+        }
+
+        alice_writer
+            .write_frame(&Frame::new(Message::TypingIndicator(
+                TypingIndicatorPayload {
+                    username: "spoofed".to_string(),
+                    target: TypingTarget::Room(5),
+                    is_typing: true,
+                },
+            )))
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_reader.read_frame().await.unwrap().unwrap().message,
+            Message::TypingIndicator(TypingIndicatorPayload {
+                username: "alice".to_string(),
+                target: TypingTarget::Room(5),
+                is_typing: true,
+            })
+        );
+
+        // Direct typing indicator reaches Alice cleanly without ack/storage.
+        bob_writer
+            .write_frame(&Frame::new(Message::TypingIndicator(
+                TypingIndicatorPayload {
+                    username: "bob".to_string(),
+                    target: TypingTarget::Direct("alice".to_string()),
+                    is_typing: false,
+                },
+            )))
+            .await
+            .unwrap();
+        assert_eq!(
+            alice_reader.read_frame().await.unwrap().unwrap().message,
+            Message::TypingIndicator(TypingIndicatorPayload {
+                username: "bob".to_string(),
+                target: TypingTarget::Direct("alice".to_string()),
+                is_typing: false,
+            })
+        );
+
+        // Bob disconnects -> Alice receives live offline PresenceUpdate.
+        drop((bob_writer, bob_reader));
+        bob_join.await.unwrap().unwrap();
+        assert_eq!(
+            alice_reader.read_frame().await.unwrap().unwrap().message,
+            Message::PresenceUpdate(PresenceUpdatePayload {
+                username: "bob".to_string(),
+                online: false,
+                node_id: String::new(),
+            })
+        );
+
+        let _ = alice_tx.send(true);
+        drop((alice_writer, alice_reader));
+        alice_join.await.unwrap().unwrap();
     }
 }
