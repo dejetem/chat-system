@@ -56,8 +56,35 @@ async fn redis_cross_node_room_and_direct_pubsub_and_shutdown_cleanup() {
         .unwrap();
     assert_eq!(got_room, room_msg);
 
-    // Register bob on node-b and route a direct message from node-a -> node-b.
+    // Register bob on node-b and route presence + direct messages from node-a -> node-b.
+    assert!(node_a.subscribe_presence("bob").await.unwrap());
+    assert!(!node_a.query_presence("bob").await.unwrap().online);
+    let mut rx_a = node_a.subscribe_events();
+
     assert!(node_b.register_user_session("bob").await.unwrap());
+    let online_ev = timeout(Duration::from_secs(2), rx_a.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        online_ev,
+        PubSubEnvelope::PresenceUpdate {
+            origin_node_id: "node-b".to_string(),
+            username: "bob".to_string(),
+            online: true,
+            node_id: Some("node-b".to_string()),
+        }
+    );
+    assert_eq!(
+        node_a
+            .query_presence("bob")
+            .await
+            .unwrap()
+            .node_id
+            .as_deref(),
+        Some("node-b")
+    );
+
     assert_eq!(
         node_a.lookup_user_nodes("bob").await.unwrap(),
         vec!["node-b".to_string()]
@@ -78,7 +105,36 @@ async fn redis_cross_node_room_and_direct_pubsub_and_shutdown_cleanup() {
         .unwrap();
     assert_eq!(got_dm, dm_msg);
 
+    let typing_msg = PubSubEnvelope::TypingIndicator {
+        origin_node_id: "node-a".to_string(),
+        username: "alice".to_string(),
+        room_id: Some(88),
+        recipient_username: None,
+        target_node_id: None,
+        is_typing: true,
+    };
+    assert!(node_a.publish_typing(&typing_msg).await.unwrap() >= 1);
+    let got_typing = timeout(Duration::from_secs(2), rx_b.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got_typing, typing_msg);
+
     node_b.shutdown().await.unwrap();
+    let offline_ev = timeout(Duration::from_secs(2), rx_a.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        offline_ev,
+        PubSubEnvelope::PresenceUpdate {
+            origin_node_id: "node-b".to_string(),
+            username: "bob".to_string(),
+            online: false,
+            node_id: None,
+        }
+    );
+    assert!(!node_a.query_presence("bob").await.unwrap().online);
     assert!(node_a.lookup_user_nodes("bob").await.unwrap().is_empty());
     node_a.shutdown().await.unwrap();
 }

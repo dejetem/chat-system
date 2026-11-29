@@ -45,6 +45,18 @@ impl KeySpace {
     pub fn user_nodes_scan_pattern(&self) -> String {
         format!("{}:user_nodes:*", self.prefix)
     }
+
+    /// Redis string key storing the online node ID (`{prefix}:user:{username}:online`) for presence lookups.
+    pub fn presence_key(&self, username: &str) -> Result<String, PubSubError> {
+        let username = validate_segment(username, "username")?;
+        Ok(format!("{}:user:{username}:online", self.prefix))
+    }
+
+    /// Redis Pub/Sub channel carrying live online/offline transitions for `username`.
+    pub fn presence_channel(&self, username: &str) -> Result<String, PubSubError> {
+        let username = validate_segment(username, "username")?;
+        Ok(format!("{}:presence:{username}", self.prefix))
+    }
 }
 
 pub(crate) fn validate_segment(raw: &str, field: &str) -> Result<String, PubSubError> {
@@ -79,11 +91,15 @@ mod tests {
             "chat:node_users:node-east-1"
         );
         assert_eq!(ks.user_nodes_scan_pattern(), "chat:user_nodes:*");
+        assert_eq!(ks.presence_key("alice").unwrap(), "chat:user:alice:online");
+        assert_eq!(ks.presence_channel("alice").unwrap(), "chat:presence:alice");
 
         assert!(KeySpace::new("").is_err());
         assert!(KeySpace::new("chat\n").is_err());
         assert!(ks.node_channel("   ").is_err());
         assert!(ks.node_users_key("").is_err());
         assert!(ks.user_nodes_key("alice\0").is_err());
+        assert!(ks.presence_key(" ").is_err());
+        assert!(ks.presence_channel("alice\n").is_err());
     }
 }
