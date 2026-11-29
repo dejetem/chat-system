@@ -68,3 +68,15 @@ pub fn read_string(cursor: &mut &[u8]) -> Result<String, ProtocolError> {
 
     Ok(String::from_utf8(bytes.to_vec())?)
 }
+
+pub fn write_bool(buffer: &mut Vec<u8>, value: bool) {
+    write_u8(buffer, u8::from(value));
+}
+
+pub fn read_bool(cursor: &mut &[u8]) -> Result<bool, ProtocolError> {
+    match read_u8(cursor)? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(ProtocolError::InvalidPayload),
+    }
+}

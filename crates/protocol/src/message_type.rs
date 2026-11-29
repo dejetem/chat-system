@@ -19,6 +19,11 @@ pub enum MessageType {
     Ack = 10,
 
     Error = 11,
+
+    PresenceUpdate = 12,
+    PresenceQuery = 13,
+    PresenceSubscribe = 14,
+    TypingIndicator = 15,
 }
 
 impl TryFrom<u8> for MessageType {
@@ -37,6 +42,10 @@ impl TryFrom<u8> for MessageType {
             9 => Ok(MessageType::PrivateMessage),
             10 => Ok(MessageType::Ack),
             11 => Ok(MessageType::Error),
+            12 => Ok(MessageType::PresenceUpdate),
+            13 => Ok(MessageType::PresenceQuery),
+            14 => Ok(MessageType::PresenceSubscribe),
+            15 => Ok(MessageType::TypingIndicator),
             _ => Err(crate::error::ProtocolError::UnknownMessage),
         }
     }

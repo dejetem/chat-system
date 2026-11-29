@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use tokio::sync::broadcast;
 
 use crate::error::PubSubError;
-use crate::message::PubSubEnvelope;
+use crate::message::{PresenceStatus, PubSubEnvelope};
 
 /// Distributed cluster Pub/Sub and user-to-node routing contract.
 #[async_trait]
@@ -56,6 +56,23 @@ pub trait PubSubBackend: Send + Sync {
         target_node_id: &str,
         envelope: &PubSubEnvelope,
     ) -> Result<usize, PubSubError>;
+
+    /// Queries the cluster-wide online/offline presence status for `username`.
+    async fn query_presence(&self, username: &str) -> Result<PresenceStatus, PubSubError>;
+
+    /// Increments the local presence watch ref-count for `username`, subscribing to its Redis
+    /// presence channel on `0 -> 1`. Returns `true` when a new cluster subscription was added.
+    async fn subscribe_presence(&self, username: &str) -> Result<bool, PubSubError>;
+
+    /// Decrements the local presence watch ref-count for `username`, unsubscribing from its Redis
+    /// presence channel on `1 -> 0`. Returns `true` when the cluster subscription was removed.
+    async fn unsubscribe_presence(&self, username: &str) -> Result<bool, PubSubError>;
+
+    /// Publishes a [`PubSubEnvelope::PresenceUpdate`] to the target user's presence channel.
+    async fn publish_presence(&self, envelope: &PubSubEnvelope) -> Result<usize, PubSubError>;
+
+    /// Publishes an ephemeral [`PubSubEnvelope::TypingIndicator`] to a room channel or target node channel.
+    async fn publish_typing(&self, envelope: &PubSubEnvelope) -> Result<usize, PubSubError>;
 
     /// Unregisters all remaining local user sessions from the cluster map and stops background listener tasks.
     async fn shutdown(&self) -> Result<(), PubSubError>;
