@@ -92,6 +92,7 @@ async fn main() -> Result<()> {
         .with_storage(Arc::new(pg_storage))
         .with_pubsub(Arc::new(redis_pubsub))
         .with_cluster(Arc::new(cluster_membership))
+        .with_reliability_config(config.reliability.clone())
         .with_room_history_limit(config.database.room_history_limit)
         .with_auth_timeout(Duration::from_secs(config.auth.auth_timeout_secs));
     server.run().await?;
