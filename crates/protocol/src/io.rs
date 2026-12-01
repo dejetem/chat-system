@@ -80,3 +80,57 @@ pub fn read_bool(cursor: &mut &[u8]) -> Result<bool, ProtocolError> {
         _ => Err(ProtocolError::InvalidPayload),
     }
 }
+
+const FLAG_MESSAGE_ID: u8 = 0x01;
+const FLAG_CLIENT_MSG_ID: u8 = 0x02;
+const VALID_DELIVERY_META_FLAGS: u8 = FLAG_MESSAGE_ID | FLAG_CLIENT_MSG_ID;
+
+pub(crate) fn write_optional_delivery_meta(
+    buffer: &mut Vec<u8>,
+    message_id: Option<u64>,
+    client_msg_id: Option<&str>,
+) {
+    let mut flags = 0u8;
+    if message_id.is_some() {
+        flags |= FLAG_MESSAGE_ID;
+    }
+    if client_msg_id.is_some() {
+        flags |= FLAG_CLIENT_MSG_ID;
+    }
+    if flags == 0 {
+        return;
+    }
+    write_u8(buffer, flags);
+    if let Some(id) = message_id {
+        write_u64(buffer, id);
+    }
+    if let Some(client_id) = client_msg_id {
+        write_string(buffer, client_id);
+    }
+}
+
+pub(crate) fn read_optional_delivery_meta(
+    cursor: &mut &[u8],
+) -> Result<(Option<u64>, Option<String>), ProtocolError> {
+    if cursor.is_empty() {
+        return Ok((None, None));
+    }
+    let flags = read_u8(cursor)?;
+    if flags == 0 || (flags & !VALID_DELIVERY_META_FLAGS) != 0 {
+        return Err(ProtocolError::InvalidPayload);
+    }
+    let message_id = if (flags & FLAG_MESSAGE_ID) != 0 {
+        Some(read_u64(cursor)?)
+    } else {
+        None
+    };
+    let client_msg_id = if (flags & FLAG_CLIENT_MSG_ID) != 0 {
+        Some(read_string(cursor)?)
+    } else {
+        None
+    };
+    if !cursor.is_empty() {
+        return Err(ProtocolError::TrailingBytes);
+    }
+    Ok((message_id, client_msg_id))
+}

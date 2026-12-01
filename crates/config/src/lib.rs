@@ -4,6 +4,7 @@ pub mod cluster;
 pub mod database;
 pub mod media;
 pub mod redis;
+pub mod reliability;
 pub mod server;
 
 pub use app::Config;
@@ -12,6 +13,7 @@ pub use cluster::ClusterConfig;
 pub use database::DatabaseConfig;
 pub use media::MediaConfig;
 pub use redis::RedisConfig;
+pub use reliability::ReliabilityConfig;
 pub use server::ServerConfig;
 
 use std::env;
@@ -105,6 +107,29 @@ impl Config {
                     .unwrap_or_else(|_| "900".into())
                     .parse()
                     .expect("Invalid S3_PRESIGN_TTL_SECS"),
+            },
+
+            reliability: ReliabilityConfig {
+                ack_timeout_ms: non_empty_env("RELIABILITY_ACK_TIMEOUT_MS")
+                    .unwrap_or_else(|| "5000".into())
+                    .parse()
+                    .expect("Invalid RELIABILITY_ACK_TIMEOUT_MS"),
+                max_retries: non_empty_env("RELIABILITY_MAX_RETRIES")
+                    .unwrap_or_else(|| "3".into())
+                    .parse()
+                    .expect("Invalid RELIABILITY_MAX_RETRIES"),
+                max_retry_backoff_ms: non_empty_env("RELIABILITY_MAX_RETRY_BACKOFF_MS")
+                    .unwrap_or_else(|| "30000".into())
+                    .parse()
+                    .expect("Invalid RELIABILITY_MAX_RETRY_BACKOFF_MS"),
+                max_pending_per_conn: non_empty_env("RELIABILITY_MAX_PENDING_PER_CONN")
+                    .unwrap_or_else(|| "1024".into())
+                    .parse()
+                    .expect("Invalid RELIABILITY_MAX_PENDING_PER_CONN"),
+                dedup_cache_capacity: non_empty_env("RELIABILITY_DEDUP_CACHE_CAPACITY")
+                    .unwrap_or_else(|| "4096".into())
+                    .parse()
+                    .expect("Invalid RELIABILITY_DEDUP_CACHE_CAPACITY"),
             },
         }
     }

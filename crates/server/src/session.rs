@@ -253,10 +253,9 @@ mod tests {
     }
 
     fn dm_frame(recipient: &str, text: &str) -> Frame {
-        Frame::new(Message::PrivateMessage(PrivateMessagePayload {
-            recipient: recipient.to_string(),
-            message: text.to_string(),
-        }))
+        Frame::new(Message::PrivateMessage(PrivateMessagePayload::new(
+            recipient, text,
+        )))
     }
 
     #[test]

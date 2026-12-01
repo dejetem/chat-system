@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -6,9 +6,10 @@ use chrono::Utc;
 
 use crate::error::StorageError;
 use crate::models::{
-    NewPrivateMessage, NewRoomMessage, StoredMessage, StoredRoom, StoredUser, clamp_history_limit,
-    default_room_name, validate_ciphertext, validate_optional_media_key, validate_role,
-    validate_room_id, validate_room_name, validate_username,
+    NewPrivateMessage, NewRoomMessage, PersistOutcome, StoredMessage, StoredRoom, StoredUser,
+    clamp_history_limit, default_room_name, validate_ciphertext, validate_message_id,
+    validate_optional_client_msg_id, validate_optional_media_key, validate_role, validate_room_id,
+    validate_room_name, validate_username,
 };
 use crate::repository::ChatStorage;
 
@@ -19,8 +20,11 @@ struct MemoryState {
     users: HashMap<String, StoredUser>,
     rooms: HashMap<u64, StoredRoom>,
     messages: Vec<StoredMessage>,
+    message_by_id: HashMap<u64, usize>,
+    client_msg_index: HashMap<(String, String), usize>,
     room_message_indices: HashMap<u64, Vec<usize>>,
     offline_queues: HashMap<String, Vec<usize>>,
+    acked_messages: HashSet<(String, u64)>,
 }
 
 impl Default for MemoryState {
@@ -31,8 +35,11 @@ impl Default for MemoryState {
             users: HashMap::new(),
             rooms: HashMap::new(),
             messages: Vec::new(),
+            message_by_id: HashMap::new(),
+            client_msg_index: HashMap::new(),
             room_message_indices: HashMap::new(),
             offline_queues: HashMap::new(),
+            acked_messages: HashSet::new(),
         }
     }
 }
@@ -160,13 +167,32 @@ impl ChatStorage for InMemoryStorage {
     }
 
     async fn store_room_message(&self, msg: NewRoomMessage) -> Result<StoredMessage, StorageError> {
+        Ok(self.store_room_message_idempotent(msg).await?.message)
+    }
+
+    async fn store_room_message_idempotent(
+        &self,
+        msg: NewRoomMessage,
+    ) -> Result<PersistOutcome, StorageError> {
         let sender_username = validate_username(&msg.sender_username)?;
         validate_room_id(msg.room_id)?;
         validate_ciphertext(&msg.ciphertext)?;
         let media_key = validate_optional_media_key(msg.media_key.as_deref())?;
+        let client_msg_id = validate_optional_client_msg_id(msg.client_msg_id.as_deref())?;
         let fallback_room_name = default_room_name(msg.room_id);
 
         let mut state = self.inner.write().expect("in-memory storage lock poisoned");
+        if let Some(ref cid) = client_msg_id
+            && let Some(&existing_idx) = state
+                .client_msg_index
+                .get(&(sender_username.clone(), cid.clone()))
+        {
+            return Ok(PersistOutcome {
+                message: state.messages[existing_idx].clone(),
+                deduplicated: true,
+            });
+        }
+
         let sender = state.ensure_user(&sender_username, "user", false);
         state.ensure_room(msg.room_id, &fallback_room_name, false, Some(sender.id));
 
@@ -176,24 +202,32 @@ impl ChatStorage for InMemoryStorage {
         let stored = StoredMessage {
             message_id,
             sender_id: sender.id,
-            sender_username,
+            sender_username: sender_username.clone(),
             room_id: Some(msg.room_id),
             recipient_id: None,
             recipient_username: None,
             ciphertext: msg.ciphertext,
             media_key,
+            client_msg_id: client_msg_id.clone(),
             created_at: Utc::now(),
         };
 
         let idx = state.messages.len();
         state.messages.push(stored.clone());
+        state.message_by_id.insert(message_id, idx);
+        if let Some(cid) = client_msg_id {
+            state.client_msg_index.insert((sender_username, cid), idx);
+        }
         state
             .room_message_indices
             .entry(msg.room_id)
             .or_default()
             .push(idx);
 
-        Ok(stored)
+        Ok(PersistOutcome {
+            message: stored,
+            deduplicated: false,
+        })
     }
 
     async fn fetch_room_history(
@@ -223,12 +257,31 @@ impl ChatStorage for InMemoryStorage {
         &self,
         msg: NewPrivateMessage,
     ) -> Result<StoredMessage, StorageError> {
+        Ok(self.store_private_message_idempotent(msg).await?.message)
+    }
+
+    async fn store_private_message_idempotent(
+        &self,
+        msg: NewPrivateMessage,
+    ) -> Result<PersistOutcome, StorageError> {
         let sender_username = validate_username(&msg.sender_username)?;
         let recipient_username = validate_username(&msg.recipient_username)?;
         validate_ciphertext(&msg.ciphertext)?;
         let media_key = validate_optional_media_key(msg.media_key.as_deref())?;
+        let client_msg_id = validate_optional_client_msg_id(msg.client_msg_id.as_deref())?;
 
         let mut state = self.inner.write().expect("in-memory storage lock poisoned");
+        if let Some(ref cid) = client_msg_id
+            && let Some(&existing_idx) = state
+                .client_msg_index
+                .get(&(sender_username.clone(), cid.clone()))
+        {
+            return Ok(PersistOutcome {
+                message: state.messages[existing_idx].clone(),
+                deduplicated: true,
+            });
+        }
+
         let sender = state.ensure_user(&sender_username, "user", false);
         let recipient = state.ensure_user(&recipient_username, "user", false);
 
@@ -238,17 +291,22 @@ impl ChatStorage for InMemoryStorage {
         let stored = StoredMessage {
             message_id,
             sender_id: sender.id,
-            sender_username,
+            sender_username: sender_username.clone(),
             room_id: None,
             recipient_id: Some(recipient.id),
             recipient_username: Some(recipient_username.clone()),
             ciphertext: msg.ciphertext,
             media_key,
+            client_msg_id: client_msg_id.clone(),
             created_at: Utc::now(),
         };
 
         let idx = state.messages.len();
         state.messages.push(stored.clone());
+        state.message_by_id.insert(message_id, idx);
+        if let Some(cid) = client_msg_id {
+            state.client_msg_index.insert((sender_username, cid), idx);
+        }
         if msg.queue_offline {
             state
                 .offline_queues
@@ -257,7 +315,60 @@ impl ChatStorage for InMemoryStorage {
                 .push(idx);
         }
 
-        Ok(stored)
+        Ok(PersistOutcome {
+            message: stored,
+            deduplicated: false,
+        })
+    }
+
+    async fn enqueue_offline_message(
+        &self,
+        recipient_username: &str,
+        message_id: u64,
+    ) -> Result<bool, StorageError> {
+        let recipient_username = validate_username(recipient_username)?;
+        validate_message_id(message_id)?;
+
+        let mut state = self.inner.write().expect("in-memory storage lock poisoned");
+        let Some(&msg_idx) = state.message_by_id.get(&message_id) else {
+            return Ok(false);
+        };
+        state.ensure_user(&recipient_username, "user", false);
+        if state
+            .acked_messages
+            .contains(&(recipient_username.clone(), message_id))
+        {
+            return Ok(false);
+        }
+
+        let mut queue = state
+            .offline_queues
+            .remove(&recipient_username)
+            .unwrap_or_default();
+        let inserted = if !queue.contains(&msg_idx) {
+            queue.push(msg_idx);
+            queue.sort_by_key(|&idx| state.messages[idx].message_id);
+            true
+        } else {
+            false
+        };
+        state.offline_queues.insert(recipient_username, queue);
+        Ok(inserted)
+    }
+
+    async fn list_offline_messages(
+        &self,
+        recipient_username: &str,
+    ) -> Result<Vec<StoredMessage>, StorageError> {
+        let recipient_username = validate_username(recipient_username)?;
+        let state = self.inner.read().expect("in-memory storage lock poisoned");
+        let Some(indices) = state.offline_queues.get(&recipient_username) else {
+            return Ok(Vec::new());
+        };
+        Ok(indices
+            .iter()
+            .map(|&idx| state.messages[idx].clone())
+            .collect())
     }
 
     async fn flush_offline_messages(
@@ -282,6 +393,46 @@ impl ChatStorage for InMemoryStorage {
             .offline_queues
             .get(&recipient_username)
             .map_or(0, Vec::len))
+    }
+
+    async fn ack_message(
+        &self,
+        recipient_username: &str,
+        message_id: u64,
+    ) -> Result<bool, StorageError> {
+        let recipient_username = validate_username(recipient_username)?;
+        validate_message_id(message_id)?;
+
+        let mut state = self.inner.write().expect("in-memory storage lock poisoned");
+        let Some(&msg_idx) = state.message_by_id.get(&message_id) else {
+            return Ok(false);
+        };
+        state.ensure_user(&recipient_username, "user", false);
+
+        let newly_acked = state
+            .acked_messages
+            .insert((recipient_username.clone(), message_id));
+        if let Some(queue) = state.offline_queues.get_mut(&recipient_username) {
+            queue.retain(|&idx| idx != msg_idx);
+            if queue.is_empty() {
+                state.offline_queues.remove(&recipient_username);
+            }
+        }
+        Ok(newly_acked)
+    }
+
+    async fn is_message_acked(
+        &self,
+        recipient_username: &str,
+        message_id: u64,
+    ) -> Result<bool, StorageError> {
+        let recipient_username = validate_username(recipient_username)?;
+        validate_message_id(message_id)?;
+
+        let state = self.inner.read().expect("in-memory storage lock poisoned");
+        Ok(state
+            .acked_messages
+            .contains(&(recipient_username, message_id)))
     }
 }
 
@@ -334,6 +485,7 @@ mod tests {
                     } else {
                         None
                     },
+                    client_msg_id: None,
                 })
                 .await
                 .unwrap();
@@ -362,6 +514,7 @@ mod tests {
                     room_id: 7,
                     ciphertext: format!("msg-{i}").into_bytes(),
                     media_key: None,
+                    client_msg_id: None,
                 })
                 .await
                 .unwrap();
@@ -387,6 +540,7 @@ mod tests {
                 recipient_username: "bob".to_string(),
                 ciphertext: b"delivered-live".to_vec(),
                 media_key: None,
+                client_msg_id: None,
                 queue_offline: false,
             })
             .await
@@ -401,6 +555,7 @@ mod tests {
                 recipient_username: "bob".to_string(),
                 ciphertext: b"offline-1".to_vec(),
                 media_key: None,
+                client_msg_id: None,
                 queue_offline: true,
             })
             .await
@@ -411,6 +566,7 @@ mod tests {
                 recipient_username: "bob".to_string(),
                 ciphertext: b"offline-2".to_vec(),
                 media_key: Some("attachments/voice.bin".to_string()),
+                client_msg_id: None,
                 queue_offline: true,
             })
             .await
@@ -437,5 +593,131 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn client_msg_id_deduplicates_per_sender_and_ack_prevents_requeue() {
+        let store = InMemoryStorage::new();
+
+        // Same sender + client_msg_id deduplicates room messages.
+        let r1 = store
+            .store_room_message_idempotent(NewRoomMessage {
+                sender_username: "alice".to_string(),
+                room_id: 9,
+                ciphertext: b"cipher-room-1".to_vec(),
+                media_key: None,
+                client_msg_id: Some("dup-key-1".to_string()),
+            })
+            .await
+            .unwrap();
+        assert!(!r1.deduplicated);
+
+        let r1_dup = store
+            .store_room_message_idempotent(NewRoomMessage {
+                sender_username: "alice".to_string(),
+                room_id: 9,
+                ciphertext: b"cipher-room-1".to_vec(),
+                media_key: None,
+                client_msg_id: Some(" dup-key-1 ".to_string()),
+            })
+            .await
+            .unwrap();
+        assert!(r1_dup.deduplicated);
+        assert_eq!(r1_dup.message.message_id, r1.message.message_id);
+        assert_eq!(store.fetch_room_history(9, 10).await.unwrap().len(), 1);
+
+        // Different sender with the same client_msg_id is independent.
+        let r2 = store
+            .store_room_message_idempotent(NewRoomMessage {
+                sender_username: "bob".to_string(),
+                room_id: 9,
+                ciphertext: b"bob-msg".to_vec(),
+                media_key: None,
+                client_msg_id: Some("dup-key-1".to_string()),
+            })
+            .await
+            .unwrap();
+        assert!(!r2.deduplicated);
+        assert_ne!(r2.message.message_id, r1.message.message_id);
+
+        // Private message idempotency + non-destructive list + ack + enqueue guard.
+        let dm = store
+            .store_private_message_idempotent(NewPrivateMessage {
+                sender_username: "alice".to_string(),
+                recipient_username: "bob".to_string(),
+                ciphertext: b"cipher-dm-1".to_vec(),
+                media_key: None,
+                client_msg_id: Some("dm-req-1".to_string()),
+                queue_offline: false,
+            })
+            .await
+            .unwrap();
+        assert!(!dm.deduplicated);
+        let dm_dup = store
+            .store_private_message_idempotent(NewPrivateMessage {
+                sender_username: "alice".to_string(),
+                recipient_username: "bob".to_string(),
+                ciphertext: b"cipher-dm-1".to_vec(),
+                media_key: None,
+                client_msg_id: Some("dm-req-1".to_string()),
+                queue_offline: true,
+            })
+            .await
+            .unwrap();
+        assert!(dm_dup.deduplicated);
+        assert_eq!(dm_dup.message.message_id, dm.message.message_id);
+        assert_eq!(store.offline_message_count("bob").await.unwrap(), 0);
+
+        // Enqueue offline, inspect non-destructively, then acknowledge once.
+        assert!(
+            store
+                .enqueue_offline_message("bob", dm.message.message_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .enqueue_offline_message("bob", dm.message.message_id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.list_offline_messages("bob").await.unwrap().len(), 1);
+        assert_eq!(store.offline_message_count("bob").await.unwrap(), 1);
+
+        assert!(
+            !store
+                .is_message_acked("bob", dm.message.message_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .ack_message("bob", dm.message.message_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .ack_message("bob", dm.message.message_id)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .is_message_acked("bob", dm.message.message_id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.offline_message_count("bob").await.unwrap(), 0);
+
+        // Enqueueing an already-acked message or unknown ID returns false.
+        assert!(
+            !store
+                .enqueue_offline_message("bob", dm.message.message_id)
+                .await
+                .unwrap()
+        );
+        assert!(!store.enqueue_offline_message("bob", 999_999).await.unwrap());
+        assert!(!store.ack_message("bob", 999_999).await.unwrap());
     }
 }

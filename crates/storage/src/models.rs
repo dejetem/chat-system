@@ -47,7 +47,15 @@ pub struct StoredMessage {
     pub recipient_username: Option<String>,
     pub ciphertext: Vec<u8>,
     pub media_key: Option<String>,
+    pub client_msg_id: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+/// Result of persisting a message with optional `client_msg_id` deduplication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistOutcome {
+    pub message: StoredMessage,
+    pub deduplicated: bool,
 }
 
 /// Input parameters for storing a new room message ciphertext.
@@ -57,6 +65,7 @@ pub struct NewRoomMessage {
     pub room_id: u64,
     pub ciphertext: Vec<u8>,
     pub media_key: Option<String>,
+    pub client_msg_id: Option<String>,
 }
 
 /// Input parameters for storing a new private message ciphertext.
@@ -66,6 +75,7 @@ pub struct NewPrivateMessage {
     pub recipient_username: String,
     pub ciphertext: Vec<u8>,
     pub media_key: Option<String>,
+    pub client_msg_id: Option<String>,
     pub queue_offline: bool,
 }
 
@@ -113,11 +123,28 @@ pub fn validate_room_name(name: &str) -> Result<String, StorageError> {
     validate_identifier(name, "room name")
 }
 
+fn to_i64_id(id: u64, field: &str) -> Result<i64, StorageError> {
+    i64::try_from(id)
+        .map_err(|_| StorageError::Validation(format!("{field} {id} exceeds signed 64-bit range")))
+}
+
 /// Converts a protocol `u64` room identifier to a non-negative PostgreSQL `BIGINT`.
 pub fn validate_room_id(room_id: u64) -> Result<i64, StorageError> {
-    i64::try_from(room_id).map_err(|_| {
-        StorageError::Validation(format!("room_id {room_id} exceeds signed 64-bit range"))
-    })
+    to_i64_id(room_id, "room_id")
+}
+
+/// Converts a protocol `u64` message identifier to a non-negative PostgreSQL `BIGINT`.
+pub fn validate_message_id(message_id: u64) -> Result<i64, StorageError> {
+    to_i64_id(message_id, "message_id")
+}
+
+/// Validates and trims an optional client-supplied idempotency token.
+pub fn validate_optional_client_msg_id(
+    client_msg_id: Option<&str>,
+) -> Result<Option<String>, StorageError> {
+    client_msg_id
+        .map(|raw| validate_identifier(raw, "client_msg_id"))
+        .transpose()
 }
 
 /// Converts a PostgreSQL `BIGINT`/`BIGSERIAL` identifier into a `u64`.
@@ -185,8 +212,8 @@ pub fn clamp_history_limit(limit: usize) -> usize {
 mod tests {
     use super::{
         MAX_HISTORY_LIMIT, MAX_IDENTIFIER_LEN, MAX_MEDIA_KEY_LEN, clamp_history_limit,
-        validate_ciphertext, validate_media_key, validate_role, validate_room_id,
-        validate_username,
+        validate_ciphertext, validate_media_key, validate_message_id,
+        validate_optional_client_msg_id, validate_role, validate_room_id, validate_username,
     };
 
     #[test]
@@ -202,6 +229,20 @@ mod tests {
 
         assert!(validate_room_id(u64::MAX).is_err());
         assert_eq!(validate_room_id(42).unwrap(), 42);
+        assert!(validate_message_id(u64::MAX).is_err());
+        assert_eq!(validate_message_id(99).unwrap(), 99);
+
+        assert_eq!(validate_optional_client_msg_id(None).unwrap(), None);
+        assert!(validate_optional_client_msg_id(Some("")).is_err());
+        assert!(validate_optional_client_msg_id(Some("   ")).is_err());
+        assert!(validate_optional_client_msg_id(Some("id\n")).is_err());
+        assert!(
+            validate_optional_client_msg_id(Some(&"x".repeat(MAX_IDENTIFIER_LEN + 1))).is_err()
+        );
+        assert_eq!(
+            validate_optional_client_msg_id(Some(" req-42 ")).unwrap(),
+            Some("req-42".to_string())
+        );
 
         assert!(validate_ciphertext(&[]).is_err());
         assert!(validate_ciphertext(b"cipher").is_ok());

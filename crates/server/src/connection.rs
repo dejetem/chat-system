@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use auth::{AuthenticatedUser, Authenticator};
+use config::ReliabilityConfig;
 use protocol::{
     AckPayload, AuthFailedPayload, AuthOkPayload, ErrorPayload, Frame, Message, PongPayload,
     PresenceUpdatePayload, PrivateMessagePayload, ProtocolError, RoomMessagePayload,
@@ -12,6 +13,7 @@ use protocol::{
 use pubsub::{PubSubBackend, PubSubEnvelope, PubSubError};
 use storage::{
     ChatStorage, DEFAULT_HISTORY_LIMIT, MediaRef, NewPrivateMessage, NewRoomMessage, StorageError,
+    validate_optional_client_msg_id as validate_client_msg_id_storage,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::error::{SendError, TrySendError};
@@ -23,6 +25,7 @@ use crate::error::{
 };
 use crate::framed::{FrameReader, FrameWriter};
 use crate::presence::PresenceManager;
+use crate::reliability::{DeliveryKind, DeliveryTracker, IdempotencyStore};
 use crate::room::RoomManager;
 use crate::session::{DirectDelivery, SessionRegistry};
 
@@ -134,6 +137,8 @@ pub struct Connection<R, W> {
     room_manager: RoomManager,
     session_registry: SessionRegistry,
     presence_manager: PresenceManager,
+    delivery_tracker: DeliveryTracker,
+    idempotency_store: IdempotencyStore,
     storage: Option<Arc<dyn ChatStorage>>,
     pubsub: Option<Arc<dyn PubSubBackend>>,
     room_history_limit: usize,
@@ -182,6 +187,8 @@ where
             room_manager,
             session_registry,
             presence_manager: PresenceManager::new(),
+            delivery_tracker: DeliveryTracker::default(),
+            idempotency_store: IdempotencyStore::default(),
             storage: None,
             pubsub: None,
             room_history_limit: DEFAULT_HISTORY_LIMIT,
@@ -198,6 +205,18 @@ where
     /// Attaches a shared [`PresenceManager`] for tracking presence subscriptions on this node.
     pub fn with_presence_manager(mut self, presence_manager: PresenceManager) -> Self {
         self.presence_manager = presence_manager;
+        self
+    }
+
+    /// Configures per-connection delivery retry, backoff, and acknowledgement bounds.
+    pub fn with_reliability_config(mut self, config: ReliabilityConfig) -> Self {
+        self.delivery_tracker = DeliveryTracker::new(&config);
+        self
+    }
+
+    /// Attaches a shared [`IdempotencyStore`] used when persistent storage is not configured.
+    pub fn with_idempotency_store(mut self, idempotency_store: IdempotencyStore) -> Self {
+        self.idempotency_store = idempotency_store;
         self
     }
 
@@ -275,6 +294,21 @@ where
                 .await;
         }
 
+        let unacked_private = self.delivery_tracker.drain_unacked_private();
+        if let (Some(storage), Some(username)) = (&self.storage, self.state.username()) {
+            for msg_id in unacked_private {
+                if let Err(err) = storage.enqueue_offline_message(username, msg_id).await {
+                    tracing::warn!(
+                        connection_id = %self.id,
+                        %username,
+                        message_id = msg_id,
+                        error = %err,
+                        "failed to re-queue unacked private message on disconnect"
+                    );
+                }
+            }
+        }
+
         if !left_rooms.is_empty() {
             tracing::debug!(
                 connection_id = %self.id,
@@ -309,6 +343,13 @@ where
         let auth_deadline = tokio::time::Instant::now() + self.auth_timeout;
 
         loop {
+            let next_retry = self.delivery_tracker.next_deadline();
+            let retry_sleep = async {
+                if let Some(deadline) = next_retry {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            };
+
             tokio::select! {
                 changed_res = shutdown_rx.changed() => {
                     match changed_res {
@@ -334,8 +375,11 @@ where
                     let _ = self.send_message(Message::AuthFailed(AuthFailedPayload)).await;
                     break;
                 }
+                _ = retry_sleep, if next_retry.is_some() => {
+                    self.handle_retry_timer().await?;
+                }
                 Some(frame) = self.outbound_rx.recv() => {
-                    self.writer.write_frame(&frame).await?;
+                    self.deliver_outbound_frame(frame).await?;
                 }
                 read_res = self.reader.read_frame() => {
                     match read_res {
@@ -499,6 +543,109 @@ where
         })
     }
 
+    async fn validate_optional_client_msg_id(
+        &mut self,
+        raw: Option<&str>,
+    ) -> Result<Option<Option<String>>, ConnectionError> {
+        match validate_client_msg_id_storage(raw) {
+            Ok(cleaned) => Ok(Some(cleaned)),
+            Err(StorageError::Validation(msg)) => {
+                self.send_error(ERR_BAD_REQUEST, msg).await?;
+                Ok(None)
+            }
+            Err(other) => {
+                self.send_storage_error("validate_client_msg_id", other)
+                    .await?;
+                Ok(None)
+            }
+        }
+    }
+
+    async fn is_persisted_private_acked(&self, message_id: u64) -> bool {
+        let (Some(storage), Some(username)) = (&self.storage, self.state.username()) else {
+            return false;
+        };
+        match storage.is_message_acked(username, message_id).await {
+            Ok(acked) => acked,
+            Err(err) => {
+                tracing::warn!(
+                    connection_id = %self.id,
+                    %username,
+                    message_id,
+                    error = %err,
+                    "failed to check persisted message ack state"
+                );
+                false
+            }
+        }
+    }
+
+    async fn requeue_private_if_unacked(&self, message_id: u64) {
+        let (Some(storage), Some(username)) = (&self.storage, self.state.username()) else {
+            return;
+        };
+        if let Err(err) = storage.enqueue_offline_message(username, message_id).await {
+            tracing::warn!(
+                connection_id = %self.id,
+                %username,
+                message_id,
+                error = %err,
+                "failed to re-queue unacked private message offline"
+            );
+        }
+    }
+
+    async fn deliver_outbound_frame(&mut self, frame: Frame) -> Result<(), ConnectionError> {
+        let tracked_meta = match &frame.message {
+            Message::RoomMessage(payload) => payload.message_id.map(|id| (id, DeliveryKind::Room)),
+            Message::PrivateMessage(payload) => {
+                payload.message_id.map(|id| (id, DeliveryKind::Private))
+            }
+            _ => None,
+        };
+
+        if let Some((msg_id, kind)) = tracked_meta {
+            if self.delivery_tracker.is_recently_acked_for(kind, msg_id)
+                || self.delivery_tracker.is_pending_for(kind, msg_id)
+            {
+                return Ok(());
+            }
+            if kind == DeliveryKind::Private && self.is_persisted_private_acked(msg_id).await {
+                self.delivery_tracker.ack(msg_id);
+                return Ok(());
+            }
+        }
+
+        self.writer.write_frame(&frame).await?;
+
+        if let Some((msg_id, kind)) = tracked_meta
+            && let Some((evicted_id, evicted_kind)) =
+                self.delivery_tracker
+                    .track(msg_id, kind, frame, tokio::time::Instant::now())
+            && evicted_kind == DeliveryKind::Private
+        {
+            self.requeue_private_if_unacked(evicted_id).await;
+        }
+        Ok(())
+    }
+
+    async fn handle_retry_timer(&mut self) -> Result<(), ConnectionError> {
+        let batch = self.delivery_tracker.poll_due(tokio::time::Instant::now());
+        for (msg_id, kind, frame) in batch.to_resend {
+            if kind == DeliveryKind::Private && self.is_persisted_private_acked(msg_id).await {
+                self.delivery_tracker.ack(msg_id);
+                continue;
+            }
+            self.writer.write_frame(&frame).await?;
+        }
+        for (msg_id, kind) in batch.exhausted {
+            if kind == DeliveryKind::Private {
+                self.requeue_private_if_unacked(msg_id).await;
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_frame(&mut self, frame: Frame) -> Result<bool, ConnectionError> {
         match frame.message {
             Message::Ping(_) => {
@@ -560,20 +707,21 @@ where
                         }
 
                         if let Some(storage) = self.storage.clone() {
-                            match storage.flush_offline_messages(&username).await {
+                            match storage.list_offline_messages(&username).await {
                                 Ok(queued) => {
                                     for record in queued {
                                         if let Some(message) = self.decode_utf8_payload(
                                             record.message_id,
                                             record.ciphertext,
                                         ) {
-                                            self.send_message(Message::PrivateMessage(
-                                                PrivateMessagePayload {
-                                                    recipient: username.clone(),
+                                            let frame = Frame::new(Message::PrivateMessage(
+                                                PrivateMessagePayload::new(
+                                                    username.clone(),
                                                     message,
-                                                },
-                                            ))
-                                            .await?;
+                                                )
+                                                .with_message_id(record.message_id),
+                                            ));
+                                            self.deliver_outbound_frame(frame).await?;
                                         }
                                     }
                                 }
@@ -582,7 +730,7 @@ where
                                         connection_id = %self.id,
                                         %username,
                                         error = %err,
-                                        "failed to flush offline messages on login"
+                                        "failed to load offline messages on login"
                                     );
                                 }
                             }
@@ -654,10 +802,10 @@ where
                     if let Some(message) =
                         self.decode_utf8_payload(record.message_id, record.ciphertext)
                     {
-                        self.send_message(Message::RoomMessage(RoomMessagePayload {
-                            room_id: payload.room_id,
-                            message,
-                        }))
+                        self.send_message(Message::RoomMessage(
+                            RoomMessagePayload::new(payload.room_id, message)
+                                .with_message_id(record.message_id),
+                        ))
                         .await?;
                     }
                 }
@@ -724,31 +872,63 @@ where
                     return Ok(true);
                 }
 
+                let Some(client_msg_id) = self
+                    .validate_optional_client_msg_id(payload.client_msg_id.as_deref())
+                    .await?
+                else {
+                    return Ok(true);
+                };
+
                 let room_id = payload.room_id;
                 let sender_username = self.state.username().unwrap_or_default().to_string();
-                let raw_message = payload.message.clone();
-                let message_id = if let Some(storage) = self.storage.clone() {
+                let raw_message = payload.message;
+                let (message_id, deduplicated) = if let Some(storage) = self.storage.clone() {
                     let media_key = MediaRef::extract_from_payload(&raw_message);
                     match storage
-                        .store_room_message(NewRoomMessage {
+                        .store_room_message_idempotent(NewRoomMessage {
                             sender_username: sender_username.clone(),
                             room_id,
                             ciphertext: raw_message.as_bytes().to_vec(),
                             media_key,
+                            client_msg_id: client_msg_id.clone(),
                         })
                         .await
                     {
-                        Ok(stored) => stored.message_id,
+                        Ok(outcome) => (outcome.message.message_id, outcome.deduplicated),
                         Err(err) => {
                             self.send_storage_error("store_room_message", err).await?;
                             return Ok(true);
                         }
                     }
+                } else if let Some(ref cid) = client_msg_id
+                    && let Some(prev_id) = self.idempotency_store.get(&sender_username, cid)
+                {
+                    (prev_id, true)
                 } else {
-                    self.room_manager.next_message_id()
+                    let message_id = self.room_manager.next_message_id();
+                    if let Some(cid) = client_msg_id {
+                        self.idempotency_store
+                            .insert(&sender_username, cid, message_id);
+                    }
+                    (message_id, false)
                 };
 
-                let broadcast_frame = Frame::new(Message::RoomMessage(payload));
+                if deduplicated {
+                    tracing::debug!(
+                        connection_id = %self.id,
+                        room_id,
+                        message_id,
+                        "deduplicated retry for room message"
+                    );
+                    self.send_message(Message::Ack(AckPayload { message_id }))
+                        .await?;
+                    return Ok(true);
+                }
+
+                let broadcast_frame = Frame::new(Message::RoomMessage(
+                    RoomMessagePayload::new(room_id, raw_message.clone())
+                        .with_message_id(message_id),
+                ));
                 self.room_manager
                     .broadcast(room_id, broadcast_frame, Some(self.id))
                     .await;
@@ -778,11 +958,12 @@ where
                     return Ok(true);
                 }
 
-                if payload.recipient.trim().is_empty() {
-                    self.send_error(ERR_BAD_REQUEST, "recipient username cannot be empty")
-                        .await?;
+                let Some(recipient) = self
+                    .validate_username_input(&payload.recipient, "recipient username")
+                    .await?
+                else {
                     return Ok(true);
-                }
+                };
 
                 if payload.message.is_empty() {
                     self.send_error(ERR_BAD_REQUEST, "private message cannot be empty")
@@ -790,18 +971,85 @@ where
                     return Ok(true);
                 }
 
+                let Some(client_msg_id) = self
+                    .validate_optional_client_msg_id(payload.client_msg_id.as_deref())
+                    .await?
+                else {
+                    return Ok(true);
+                };
+
                 let sender_username = self.state.username().unwrap_or_default().to_string();
-                let recipient = payload.recipient.clone();
-                let raw_message = payload.message.clone();
+                let raw_message = payload.message;
                 let raw_ciphertext = raw_message.as_bytes().to_vec();
                 let media_key = MediaRef::extract_from_payload(&raw_message);
-                let dm_frame = Frame::new(Message::PrivateMessage(payload));
+
+                let message_id = if let Some(storage) = self.storage.clone() {
+                    match storage
+                        .store_private_message_idempotent(NewPrivateMessage {
+                            sender_username: sender_username.clone(),
+                            recipient_username: recipient.clone(),
+                            ciphertext: raw_ciphertext,
+                            media_key,
+                            client_msg_id: client_msg_id.clone(),
+                            queue_offline: true,
+                        })
+                        .await
+                    {
+                        Ok(outcome) if outcome.deduplicated => {
+                            let message_id = outcome.message.message_id;
+                            tracing::debug!(
+                                connection_id = %self.id,
+                                %recipient,
+                                message_id,
+                                "deduplicated retry for private message"
+                            );
+                            self.send_message(Message::Ack(AckPayload { message_id }))
+                                .await?;
+                            return Ok(true);
+                        }
+                        Ok(outcome) => outcome.message.message_id,
+                        Err(err) => {
+                            self.send_storage_error("store_private_message", err)
+                                .await?;
+                            return Ok(true);
+                        }
+                    }
+                } else {
+                    if let Some(ref cid) = client_msg_id
+                        && let Some(prev_id) = self.idempotency_store.get(&sender_username, cid)
+                    {
+                        tracing::debug!(
+                            connection_id = %self.id,
+                            %recipient,
+                            message_id = prev_id,
+                            "deduplicated retry for private message"
+                        );
+                        self.send_message(Message::Ack(AckPayload {
+                            message_id: prev_id,
+                        }))
+                        .await?;
+                        return Ok(true);
+                    }
+                    self.session_registry.next_message_id()
+                };
+
+                let dm_frame = Frame::new(Message::PrivateMessage(
+                    PrivateMessagePayload::new(recipient.clone(), raw_message.clone())
+                        .with_message_id(message_id),
+                ));
 
                 let delivery = self
                     .session_registry
-                    .send_to_user(&recipient, dm_frame, Some(self.id))
+                    .send_to_user(&recipient, dm_frame.clone(), Some(self.id))
                     .await;
-                let delivered_local = matches!(delivery, DirectDelivery::DeliveredLocal { .. });
+                let delivered_local = if self.storage.is_some() {
+                    matches!(
+                        delivery,
+                        DirectDelivery::DeliveredLocal { delivered, .. } if delivered > 0
+                    )
+                } else {
+                    matches!(delivery, DirectDelivery::DeliveredLocal { .. })
+                };
 
                 let mut delivered_remote = 0usize;
                 if let Some(pubsub) = self.pubsub.clone() {
@@ -822,7 +1070,7 @@ where
                             target_node_id: target_node.clone(),
                             sender_username: sender_username.clone(),
                             recipient_username: recipient.clone(),
-                            message_id: None,
+                            message_id: Some(message_id),
                             message: raw_message.clone(),
                         };
                         match pubsub.publish_direct(&target_node, &envelope).await {
@@ -848,110 +1096,53 @@ where
                 }
 
                 let delivered_any = delivered_local || delivered_remote > 0;
-                match (delivered_any, self.storage.clone()) {
-                    (true, Some(storage)) => {
-                        match storage
-                            .store_private_message(NewPrivateMessage {
-                                sender_username,
-                                recipient_username: recipient.clone(),
-                                ciphertext: raw_ciphertext,
-                                media_key,
-                                queue_offline: false,
-                            })
-                            .await
-                        {
-                            Ok(stored) => {
-                                let message_id = stored.message_id;
-                                tracing::debug!(
-                                    connection_id = %self.id,
-                                    %recipient,
-                                    message_id,
-                                    delivered_local,
-                                    delivered_remote,
-                                    "delivered and persisted private message"
-                                );
-                                self.send_message(Message::Ack(AckPayload { message_id }))
-                                    .await?;
-                            }
-                            Err(err) => {
-                                self.send_storage_error("store_private_message", err)
-                                    .await?;
-                                return Ok(true);
-                            }
+                if self.storage.is_some() {
+                    if !delivered_any {
+                        if self.session_registry.is_online(&recipient) {
+                            let _ = self
+                                .session_registry
+                                .send_to_user(&recipient, dm_frame, None)
+                                .await;
                         }
-                    }
-                    (true, None) => {
-                        let message_id = self.session_registry.next_message_id();
+                        tracing::debug!(
+                            connection_id = %self.id,
+                            %recipient,
+                            message_id,
+                            "buffered offline private message"
+                        );
+                    } else {
                         tracing::debug!(
                             connection_id = %self.id,
                             %recipient,
                             message_id,
                             delivered_local,
                             delivered_remote,
-                            "delivered private message"
+                            "delivered and persisted private message"
                         );
-                        self.send_message(Message::Ack(AckPayload { message_id }))
-                            .await?;
                     }
-                    (false, Some(storage)) => {
-                        match storage
-                            .store_private_message(NewPrivateMessage {
-                                sender_username,
-                                recipient_username: recipient.clone(),
-                                ciphertext: raw_ciphertext,
-                                media_key,
-                                queue_offline: true,
-                            })
-                            .await
-                        {
-                            Ok(stored) => {
-                                let message_id = stored.message_id;
-                                tracing::debug!(
-                                    connection_id = %self.id,
-                                    %recipient,
-                                    message_id,
-                                    "buffered offline private message"
-                                );
-                                self.send_message(Message::Ack(AckPayload { message_id }))
-                                    .await?;
-
-                                if self.session_registry.is_online(&recipient)
-                                    && let Ok(queued) =
-                                        storage.flush_offline_messages(&recipient).await
-                                {
-                                    for record in queued {
-                                        if let Some(msg) = self.decode_utf8_payload(
-                                            record.message_id,
-                                            record.ciphertext,
-                                        ) {
-                                            let frame = Frame::new(Message::PrivateMessage(
-                                                PrivateMessagePayload {
-                                                    recipient: recipient.clone(),
-                                                    message: msg,
-                                                },
-                                            ));
-                                            let _ = self
-                                                .session_registry
-                                                .send_to_user(&recipient, frame, None)
-                                                .await;
-                                        }
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                self.send_storage_error("store_offline_private_message", err)
-                                    .await?;
-                                return Ok(true);
-                            }
-                        }
-                    }
-                    (false, None) => {
-                        self.send_error(
-                            ERR_NOT_FOUND,
-                            format!("recipient '{recipient}' is not online"),
-                        )
+                    self.send_message(Message::Ack(AckPayload { message_id }))
                         .await?;
+                } else if delivered_any {
+                    if let Some(cid) = client_msg_id {
+                        self.idempotency_store
+                            .insert(&sender_username, cid, message_id);
                     }
+                    tracing::debug!(
+                        connection_id = %self.id,
+                        %recipient,
+                        message_id,
+                        delivered_local,
+                        delivered_remote,
+                        "delivered private message"
+                    );
+                    self.send_message(Message::Ack(AckPayload { message_id }))
+                        .await?;
+                } else {
+                    self.send_error(
+                        ERR_NOT_FOUND,
+                        format!("recipient '{recipient}' is not online"),
+                    )
+                    .await?;
                 }
                 Ok(true)
             }
@@ -1150,9 +1341,31 @@ where
                 }
                 Ok(true)
             }
+            Message::Ack(payload) => {
+                if !self.state.is_authenticated() {
+                    self.send_error(ERR_UNAUTHORIZED, "authentication required")
+                        .await?;
+                    return Ok(true);
+                }
+
+                if payload.message_id == 0 {
+                    self.send_error(ERR_BAD_REQUEST, "message_id must be greater than 0")
+                        .await?;
+                    return Ok(true);
+                }
+
+                self.delivery_tracker.ack(payload.message_id);
+                if let (Some(storage), Some(username)) = (
+                    self.storage.clone(),
+                    self.state.username().map(str::to_string),
+                ) && let Err(err) = storage.ack_message(&username, payload.message_id).await
+                {
+                    self.send_storage_error("ack_message", err).await?;
+                }
+                Ok(true)
+            }
             Message::AuthOk(_)
             | Message::AuthFailed(_)
-            | Message::Ack(_)
             | Message::Error(_)
             | Message::PresenceUpdate(_) => {
                 self.send_error(ERR_BAD_REQUEST, "unexpected client message type")
@@ -1170,6 +1383,7 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use auth::{Authenticator, Claims, JwtAuthenticator, Role};
+    use config::ReliabilityConfig;
     use protocol::{
         AckPayload, AuthFailedPayload, AuthOkPayload, AuthPayload, ErrorPayload, Frame,
         JoinRoomPayload, LeaveRoomPayload, MAGIC, Message, MessageType, PingPayload, PongPayload,
@@ -1189,6 +1403,7 @@ mod tests {
     };
     use crate::framed::{FrameReader, FrameWriter};
     use crate::presence::PresenceManager;
+    use crate::reliability::IdempotencyStore;
     use crate::room::RoomManager;
     use crate::session::SessionRegistry;
 
@@ -1390,14 +1605,9 @@ mod tests {
         for msg in [
             Message::JoinRoom(JoinRoomPayload { room_id: 1 }),
             Message::LeaveRoom(LeaveRoomPayload { room_id: 1 }),
-            Message::RoomMessage(RoomMessagePayload {
-                room_id: 1,
-                message: "hi".to_string(),
-            }),
-            Message::PrivateMessage(PrivateMessagePayload {
-                recipient: "bob".to_string(),
-                message: "secret".to_string(),
-            }),
+            Message::RoomMessage(RoomMessagePayload::new(1, "hi")),
+            Message::PrivateMessage(PrivateMessagePayload::new("bob", "secret")),
+            Message::Ack(AckPayload { message_id: 1 }),
         ] {
             writer.write_frame(&Frame::new(msg)).await.unwrap();
             let reply = reader.read_frame().await.unwrap().unwrap();
@@ -1459,10 +1669,10 @@ mod tests {
 
         // Sending to a room without joining returns 403 Forbidden.
         writer
-            .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload {
-                room_id: 5,
-                message: "ciphertext".to_string(),
-            })))
+            .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+                5,
+                "ciphertext",
+            ))))
             .await
             .unwrap();
         assert_eq!(
@@ -1487,10 +1697,10 @@ mod tests {
 
         // Subscribed RoomMessage -> Ack(message_id).
         writer
-            .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload {
-                room_id: 5,
-                message: "ciphertext".to_string(),
-            })))
+            .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+                5,
+                "ciphertext",
+            ))))
             .await
             .unwrap();
         match reader.read_frame().await.unwrap().unwrap().message {
@@ -1528,10 +1738,7 @@ mod tests {
         // Private messages to offline users return 404 Not Found.
         writer
             .write_frame(&Frame::new(Message::PrivateMessage(
-                PrivateMessagePayload {
-                    recipient: "bob".to_string(),
-                    message: "ciphertext".to_string(),
-                },
+                PrivateMessagePayload::new("bob", "ciphertext"),
             )))
             .await
             .unwrap();
@@ -1628,10 +1835,7 @@ mod tests {
         );
         assert_eq!(room_manager.subscriber_count(42), 2);
 
-        let msg = RoomMessagePayload {
-            room_id: 42,
-            message: "hello bob".to_string(),
-        };
+        let msg = RoomMessagePayload::new(42, "hello bob");
         alice_writer
             .write_frame(&Frame::new(Message::RoomMessage(msg.clone())))
             .await
@@ -1643,7 +1847,7 @@ mod tests {
         }
         assert_eq!(
             bob_reader.read_frame().await.unwrap().unwrap().message,
-            Message::RoomMessage(msg)
+            Message::RoomMessage(msg.with_message_id(1))
         );
 
         drop(bob_writer);
@@ -1695,10 +1899,10 @@ mod tests {
         );
 
         writer
-            .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload {
-                room_id: 9,
-                message: String::new(),
-            })))
+            .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+                9,
+                String::new(),
+            ))))
             .await
             .unwrap();
         assert_eq!(
@@ -1762,10 +1966,7 @@ mod tests {
 
         assert_eq!(session_registry.online_user_count(), 2);
 
-        let dm = PrivateMessagePayload {
-            recipient: "bob".to_string(),
-            message: "secret ciphertext".to_string(),
-        };
+        let dm = PrivateMessagePayload::new("bob", "secret ciphertext");
         alice_writer
             .write_frame(&Frame::new(Message::PrivateMessage(dm.clone())))
             .await
@@ -1776,7 +1977,7 @@ mod tests {
         }
         assert_eq!(
             bob_reader.read_frame().await.unwrap().unwrap().message,
-            Message::PrivateMessage(dm)
+            Message::PrivateMessage(dm.with_message_id(1))
         );
 
         drop(bob_writer);
@@ -1787,10 +1988,7 @@ mod tests {
 
         alice_writer
             .write_frame(&Frame::new(Message::PrivateMessage(
-                PrivateMessagePayload {
-                    recipient: "bob".to_string(),
-                    message: "after disconnect".to_string(),
-                },
+                PrivateMessagePayload::new("bob", "after disconnect"),
             )))
             .await
             .unwrap();
@@ -1866,25 +2064,25 @@ mod tests {
 
         assert_eq!(session_registry.session_count_for("alice"), 2);
 
-        let dm = PrivateMessagePayload {
-            recipient: "alice".to_string(),
-            message: "for both devices".to_string(),
-        };
+        let dm = PrivateMessagePayload::new("alice", "for both devices");
         bob_writer
             .write_frame(&Frame::new(Message::PrivateMessage(dm.clone())))
             .await
             .unwrap();
-        match bob_reader.read_frame().await.unwrap().unwrap().message {
-            Message::Ack(ack) => assert!(ack.message_id >= 1),
+        let ack_id = match bob_reader.read_frame().await.unwrap().unwrap().message {
+            Message::Ack(ack) => {
+                assert!(ack.message_id >= 1);
+                ack.message_id
+            }
             other => panic!("expected Ack, got {other:?}"),
-        }
+        };
         assert_eq!(
             laptop_reader.read_frame().await.unwrap().unwrap().message,
-            Message::PrivateMessage(dm.clone())
+            Message::PrivateMessage(dm.clone().with_message_id(ack_id))
         );
         assert_eq!(
             phone_reader.read_frame().await.unwrap().unwrap().message,
-            Message::PrivateMessage(dm)
+            Message::PrivateMessage(dm.with_message_id(ack_id))
         );
 
         drop((
@@ -1929,10 +2127,7 @@ mod tests {
 
         writer
             .write_frame(&Frame::new(Message::PrivateMessage(
-                PrivateMessagePayload {
-                    recipient: "   ".to_string(),
-                    message: "hi".to_string(),
-                },
+                PrivateMessagePayload::new("   ", "hi"),
             )))
             .await
             .unwrap();
@@ -1946,10 +2141,7 @@ mod tests {
 
         writer
             .write_frame(&Frame::new(Message::PrivateMessage(
-                PrivateMessagePayload {
-                    recipient: "bob".to_string(),
-                    message: String::new(),
-                },
+                PrivateMessagePayload::new("bob", String::new()),
             )))
             .await
             .unwrap();
@@ -2145,10 +2337,7 @@ mod tests {
             join,
         } = spawn_connection();
 
-        let pushed = Frame::new(Message::RoomMessage(RoomMessagePayload {
-            room_id: 10,
-            message: "fanout".to_string(),
-        }));
+        let pushed = Frame::new(Message::RoomMessage(RoomMessagePayload::new(10, "fanout")));
         handle.send(pushed.clone()).await.unwrap();
 
         assert_eq!(reader.read_frame().await.unwrap(), Some(pushed));
@@ -2264,10 +2453,9 @@ mod tests {
         let ciphertexts = ["cipher-msg-1", "cipher-msg-2", "cipher-msg-3"];
         for (idx, body) in ciphertexts.iter().enumerate() {
             alice_writer
-                .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload {
-                    room_id: 10,
-                    message: (*body).to_string(),
-                })))
+                .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+                    10, *body,
+                ))))
                 .await
                 .unwrap();
             match alice_reader.read_frame().await.unwrap().unwrap().message {
@@ -2320,13 +2508,12 @@ mod tests {
             Message::Ack(AckPayload { message_id: 10 })
         );
 
-        for expected in ciphertexts {
+        for (idx, expected) in ciphertexts.iter().enumerate() {
             assert_eq!(
                 bob_reader.read_frame().await.unwrap().unwrap().message,
-                Message::RoomMessage(RoomMessagePayload {
-                    room_id: 10,
-                    message: expected.to_string(),
-                })
+                Message::RoomMessage(
+                    RoomMessagePayload::new(10, *expected).with_message_id((idx + 1) as u64),
+                )
             );
         }
 
@@ -2373,10 +2560,7 @@ mod tests {
         for (idx, body) in ["offline-cipher-1", "offline-cipher-2"].iter().enumerate() {
             alice_writer
                 .write_frame(&Frame::new(Message::PrivateMessage(
-                    PrivateMessagePayload {
-                        recipient: "bob".to_string(),
-                        message: (*body).to_string(),
-                    },
+                    PrivateMessagePayload::new("bob", *body),
                 )))
                 .await
                 .unwrap();
@@ -2387,7 +2571,7 @@ mod tests {
         }
         assert_eq!(storage.offline_message_count("bob").await.unwrap(), 2);
 
-        // Bob connects and authenticates -> receives AuthOk then both buffered DMs in order.
+        // Bob connects and authenticates -> receives AuthOk then both buffered DMs with message_id.
         let bob = spawn_connection_with_storage(
             ConnectionId(2),
             room_manager.clone(),
@@ -2414,15 +2598,27 @@ mod tests {
             Message::AuthOk(AuthOkPayload)
         );
 
-        for expected in ["offline-cipher-1", "offline-cipher-2"] {
+        for (idx, expected) in ["offline-cipher-1", "offline-cipher-2"].iter().enumerate() {
+            let msg_id = (idx + 1) as u64;
             assert_eq!(
                 bob_reader.read_frame().await.unwrap().unwrap().message,
-                Message::PrivateMessage(PrivateMessagePayload {
-                    recipient: "bob".to_string(),
-                    message: expected.to_string(),
-                })
+                Message::PrivateMessage(
+                    PrivateMessagePayload::new("bob", *expected).with_message_id(msg_id),
+                )
             );
+            bob_writer
+                .write_frame(&Frame::new(Message::Ack(AckPayload { message_id: msg_id })))
+                .await
+                .unwrap();
         }
+        bob_writer
+            .write_frame(&Frame::new(Message::Ping(PingPayload)))
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_reader.read_frame().await.unwrap().unwrap().message,
+            Message::Pong(PongPayload)
+        );
         assert_eq!(storage.offline_message_count("bob").await.unwrap(), 0);
 
         drop((bob_writer, bob_reader));
@@ -2549,10 +2745,10 @@ mod tests {
             Message::Ack(AckPayload { message_id: 30 })
         );
         alice_writer
-            .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload {
-                room_id: 30,
-                message: "cipher-cross-node".to_string(),
-            })))
+            .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+                30,
+                "cipher-cross-node",
+            ))))
             .await
             .unwrap();
         match alice_reader.read_frame().await.unwrap().unwrap().message {
@@ -2573,10 +2769,7 @@ mod tests {
         // Alice DMs Bob -> Ack + DirectMessage envelope published to node-2.
         alice_writer
             .write_frame(&Frame::new(Message::PrivateMessage(
-                PrivateMessagePayload {
-                    recipient: "bob".to_string(),
-                    message: "cipher-dm-cross-node".to_string(),
-                },
+                PrivateMessagePayload::new("bob", "cipher-dm-cross-node"),
             )))
             .await
             .unwrap();
@@ -2591,7 +2784,7 @@ mod tests {
                 target_node_id: "node-2".to_string(),
                 sender_username: "alice".to_string(),
                 recipient_username: "bob".to_string(),
-                message_id: None,
+                message_id: Some(1),
                 message: "cipher-dm-cross-node".to_string(),
             }
         );
@@ -2603,10 +2796,7 @@ mod tests {
 
         alice_writer
             .write_frame(&Frame::new(Message::PrivateMessage(
-                PrivateMessagePayload {
-                    recipient: "bob".to_string(),
-                    message: "after disconnect".to_string(),
-                },
+                PrivateMessagePayload::new("bob", "after disconnect"),
             )))
             .await
             .unwrap();
@@ -2835,5 +3025,407 @@ mod tests {
         let _ = alice_tx.send(true);
         drop((alice_writer, alice_reader));
         alice_join.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn idempotent_client_msg_id_deduplicates_room_and_private_retries() {
+        let auth = test_authenticator();
+
+        // Part A: With persistent InMemoryStorage.
+        let room_manager = RoomManager::new();
+        let session_registry = SessionRegistry::new();
+        let storage = Arc::new(InMemoryStorage::new());
+        let storage_trait: Arc<dyn ChatStorage> = storage.clone();
+
+        let alice = spawn_connection_with_storage(
+            ConnectionId(1),
+            room_manager.clone(),
+            session_registry.clone(),
+            Arc::clone(&auth),
+            Arc::clone(&storage_trait),
+            50,
+        );
+        let bob = spawn_connection_with_storage(
+            ConnectionId(2),
+            room_manager,
+            session_registry,
+            Arc::clone(&auth),
+            storage_trait,
+            50,
+        );
+        let mut alice_writer = alice.writer;
+        let mut alice_reader = alice.reader;
+        let mut bob_writer = bob.writer;
+        let mut bob_reader = bob.reader;
+
+        for (user, w, r) in [
+            ("alice", &mut alice_writer, &mut alice_reader),
+            ("bob", &mut bob_writer, &mut bob_reader),
+        ] {
+            let token = auth
+                .issue_token(user, Role::User, Duration::from_secs(60))
+                .unwrap();
+            w.write_frame(&Frame::new(Message::Auth(AuthPayload {
+                username: user.to_string(),
+                token,
+            })))
+            .await
+            .unwrap();
+            assert_eq!(
+                r.read_frame().await.unwrap().unwrap().message,
+                Message::AuthOk(AuthOkPayload)
+            );
+            w.write_frame(&Frame::new(Message::JoinRoom(JoinRoomPayload {
+                room_id: 21,
+            })))
+            .await
+            .unwrap();
+            assert_eq!(
+                r.read_frame().await.unwrap().unwrap().message,
+                Message::Ack(AckPayload { message_id: 21 })
+            );
+        }
+
+        // Empty client_msg_id is rejected with 400 Bad Request.
+        alice_writer
+            .write_frame(&Frame::new(Message::RoomMessage(
+                RoomMessagePayload::new(21, "cipher").with_client_msg_id("   "),
+            )))
+            .await
+            .unwrap();
+        match alice_reader.read_frame().await.unwrap().unwrap().message {
+            Message::Error(err) => assert_eq!(err.code, ERR_BAD_REQUEST),
+            other => panic!("expected 400 Bad Request, got {other:?}"),
+        }
+
+        // Room retry with same client_msg_id deduplicates DB write & broadcast (outbound strips client_msg_id).
+        let room_send =
+            RoomMessagePayload::new(21, "cipher-room-once").with_client_msg_id("cli-room-1");
+        alice_writer
+            .write_frame(&Frame::new(Message::RoomMessage(room_send.clone())))
+            .await
+            .unwrap();
+        let room_id = match alice_reader.read_frame().await.unwrap().unwrap().message {
+            Message::Ack(ack) => ack.message_id,
+            other => panic!("expected Ack, got {other:?}"),
+        };
+        alice_writer
+            .write_frame(&Frame::new(Message::RoomMessage(room_send)))
+            .await
+            .unwrap();
+        assert_eq!(
+            alice_reader.read_frame().await.unwrap().unwrap().message,
+            Message::Ack(AckPayload {
+                message_id: room_id,
+            })
+        );
+        assert_eq!(storage.all_messages().len(), 1);
+        assert_eq!(
+            bob_reader.read_frame().await.unwrap().unwrap().message,
+            Message::RoomMessage(
+                RoomMessagePayload::new(21, "cipher-room-once").with_message_id(room_id),
+            )
+        );
+
+        // Private retry with same client_msg_id delivers once and stores once.
+        let dm_send =
+            PrivateMessagePayload::new("bob", "cipher-dm-once").with_client_msg_id("cli-dm-1");
+        alice_writer
+            .write_frame(&Frame::new(Message::PrivateMessage(dm_send.clone())))
+            .await
+            .unwrap();
+        let dm_id = match alice_reader.read_frame().await.unwrap().unwrap().message {
+            Message::Ack(ack) => ack.message_id,
+            other => panic!("expected Ack, got {other:?}"),
+        };
+        alice_writer
+            .write_frame(&Frame::new(Message::PrivateMessage(dm_send)))
+            .await
+            .unwrap();
+        assert_eq!(
+            alice_reader.read_frame().await.unwrap().unwrap().message,
+            Message::Ack(AckPayload { message_id: dm_id })
+        );
+        assert_eq!(storage.all_messages().len(), 2);
+        assert_eq!(
+            bob_reader.read_frame().await.unwrap().unwrap().message,
+            Message::PrivateMessage(
+                PrivateMessagePayload::new("bob", "cipher-dm-once").with_message_id(dm_id),
+            )
+        );
+
+        bob_writer
+            .write_frame(&Frame::new(Message::Ping(PingPayload)))
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_reader.read_frame().await.unwrap().unwrap().message,
+            Message::Pong(PongPayload)
+        );
+
+        drop((alice_writer, alice_reader, bob_writer, bob_reader));
+        alice.join.await.unwrap().unwrap();
+        bob.join.await.unwrap().unwrap();
+
+        // Part B: Storage-less mode using IdempotencyStore.
+        let room_mgr_2 = RoomManager::new();
+        let session_reg_2 = SessionRegistry::new();
+        let shared_idem = IdempotencyStore::new(64);
+        let spawn_no_storage = |id: ConnectionId| {
+            let (client_stream, server_stream) = duplex(4096);
+            let (client_read, client_write) = tokio::io::split(client_stream);
+            let (server_read, server_write) = tokio::io::split(server_stream);
+            let mut conn = Connection::new(
+                id,
+                test_addr(),
+                server_read,
+                server_write,
+                Arc::clone(&auth) as Arc<dyn Authenticator>,
+                room_mgr_2.clone(),
+                session_reg_2.clone(),
+            )
+            .with_idempotency_store(shared_idem.clone());
+            let (tx, rx) = watch::channel(false);
+            let join = tokio::spawn(async move {
+                conn.run(rx).await?;
+                Ok::<_, ConnectionError>(conn.state().clone())
+            });
+            (
+                FrameWriter::new(client_write),
+                FrameReader::new(client_read),
+                tx,
+                join,
+            )
+        };
+        let (mut aw, mut ar, _atx, ajoin) = spawn_no_storage(ConnectionId(10));
+        let (mut bw, mut br, _btx, bjoin) = spawn_no_storage(ConnectionId(11));
+        for (user, w, r) in [("alice", &mut aw, &mut ar), ("bob", &mut bw, &mut br)] {
+            let token = auth
+                .issue_token(user, Role::User, Duration::from_secs(60))
+                .unwrap();
+            w.write_frame(&Frame::new(Message::Auth(AuthPayload {
+                username: user.to_string(),
+                token,
+            })))
+            .await
+            .unwrap();
+            assert_eq!(
+                r.read_frame().await.unwrap().unwrap().message,
+                Message::AuthOk(AuthOkPayload)
+            );
+        }
+        let no_store_dm =
+            PrivateMessagePayload::new("bob", "ephemeral-dm").with_client_msg_id("no-store-key");
+        aw.write_frame(&Frame::new(Message::PrivateMessage(no_store_dm.clone())))
+            .await
+            .unwrap();
+        let first_id = match ar.read_frame().await.unwrap().unwrap().message {
+            Message::Ack(ack) => ack.message_id,
+            other => panic!("expected Ack, got {other:?}"),
+        };
+        aw.write_frame(&Frame::new(Message::PrivateMessage(no_store_dm)))
+            .await
+            .unwrap();
+        assert_eq!(
+            ar.read_frame().await.unwrap().unwrap().message,
+            Message::Ack(AckPayload {
+                message_id: first_id,
+            })
+        );
+        assert_eq!(
+            br.read_frame().await.unwrap().unwrap().message,
+            Message::PrivateMessage(
+                PrivateMessagePayload::new("bob", "ephemeral-dm").with_message_id(first_id),
+            )
+        );
+        bw.write_frame(&Frame::new(Message::Ping(PingPayload)))
+            .await
+            .unwrap();
+        assert_eq!(
+            br.read_frame().await.unwrap().unwrap().message,
+            Message::Pong(PongPayload)
+        );
+        drop((aw, ar, bw, br));
+        ajoin.await.unwrap().unwrap();
+        bjoin.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn unacked_delivery_retries_until_client_ack_and_requeues_on_disconnect() {
+        let auth = test_authenticator();
+        let room_manager = RoomManager::new();
+        let session_registry = SessionRegistry::new();
+        let storage = Arc::new(InMemoryStorage::new());
+        let storage_trait: Arc<dyn ChatStorage> = storage.clone();
+        let reliability = ReliabilityConfig {
+            ack_timeout_ms: 40,
+            max_retries: 2,
+            max_retry_backoff_ms: 80,
+            ..ReliabilityConfig::default()
+        };
+
+        let spawn_reliable = |id: ConnectionId| {
+            let (client_stream, server_stream) = duplex(4096);
+            let (client_read, client_write) = tokio::io::split(client_stream);
+            let (server_read, server_write) = tokio::io::split(server_stream);
+            let mut conn = Connection::new(
+                id,
+                test_addr(),
+                server_read,
+                server_write,
+                Arc::clone(&auth) as Arc<dyn Authenticator>,
+                room_manager.clone(),
+                session_registry.clone(),
+            )
+            .with_storage(Arc::clone(&storage_trait))
+            .with_reliability_config(reliability.clone());
+            let (tx, rx) = watch::channel(false);
+            let join = tokio::spawn(async move {
+                conn.run(rx).await?;
+                Ok::<_, ConnectionError>(conn.state().clone())
+            });
+            (
+                FrameWriter::new(client_write),
+                FrameReader::new(client_read),
+                tx,
+                join,
+            )
+        };
+
+        let (mut alice_w, mut alice_r, _atx, alice_j) = spawn_reliable(ConnectionId(1));
+        let (mut bob_w, mut bob_r, _btx, bob_j) = spawn_reliable(ConnectionId(2));
+
+        for (user, w, r) in [
+            ("alice", &mut alice_w, &mut alice_r),
+            ("bob", &mut bob_w, &mut bob_r),
+        ] {
+            let token = auth
+                .issue_token(user, Role::User, Duration::from_secs(60))
+                .unwrap();
+            w.write_frame(&Frame::new(Message::Auth(AuthPayload {
+                username: user.to_string(),
+                token,
+            })))
+            .await
+            .unwrap();
+            assert_eq!(
+                r.read_frame().await.unwrap().unwrap().message,
+                Message::AuthOk(AuthOkPayload)
+            );
+        }
+
+        // DM 1: Bob reads initial + retried frame, then sends Ack(id1).
+        alice_w
+            .write_frame(&Frame::new(Message::PrivateMessage(
+                PrivateMessagePayload::new("bob", "retry-until-acked"),
+            )))
+            .await
+            .unwrap();
+        let id1 = match alice_r.read_frame().await.unwrap().unwrap().message {
+            Message::Ack(ack) => ack.message_id,
+            other => panic!("expected Ack, got {other:?}"),
+        };
+        let expected1 = Message::PrivateMessage(
+            PrivateMessagePayload::new("bob", "retry-until-acked").with_message_id(id1),
+        );
+        assert_eq!(
+            bob_r.read_frame().await.unwrap().unwrap().message,
+            expected1
+        );
+        assert_eq!(storage.offline_message_count("bob").await.unwrap(), 1);
+
+        // Wait for first retry due to missing Ack.
+        let retry_frame = tokio::time::timeout(Duration::from_secs(2), bob_r.read_frame())
+            .await
+            .expect("timed out waiting for DM retry")
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry_frame.message, expected1);
+
+        // Client acks DM 1 and verifies durable ack + offline cleanup + no further retries.
+        bob_w
+            .write_frame(&Frame::new(Message::Ack(AckPayload { message_id: id1 })))
+            .await
+            .unwrap();
+        bob_w
+            .write_frame(&Frame::new(Message::Ping(PingPayload)))
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_r.read_frame().await.unwrap().unwrap().message,
+            Message::Pong(PongPayload)
+        );
+        assert!(storage.is_message_acked("bob", id1).await.unwrap());
+        assert_eq!(storage.offline_message_count("bob").await.unwrap(), 0);
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        bob_w
+            .write_frame(&Frame::new(Message::Ping(PingPayload)))
+            .await
+            .unwrap();
+        assert_eq!(
+            bob_r.read_frame().await.unwrap().unwrap().message,
+            Message::Pong(PongPayload)
+        );
+
+        // DM 2: Bob receives DM 2 but disconnects WITHOUT acking -> re-queued offline automatically.
+        alice_w
+            .write_frame(&Frame::new(Message::PrivateMessage(
+                PrivateMessagePayload::new("bob", "unacked-before-drop"),
+            )))
+            .await
+            .unwrap();
+        let id2 = match alice_r.read_frame().await.unwrap().unwrap().message {
+            Message::Ack(ack) => ack.message_id,
+            other => panic!("expected Ack, got {other:?}"),
+        };
+        assert_eq!(
+            bob_r.read_frame().await.unwrap().unwrap().message,
+            Message::PrivateMessage(
+                PrivateMessagePayload::new("bob", "unacked-before-drop").with_message_id(id2),
+            )
+        );
+        drop((bob_w, bob_r));
+        bob_j.await.unwrap().unwrap();
+        assert_eq!(storage.offline_message_count("bob").await.unwrap(), 1);
+
+        // Bob reconnects -> receives DM 2 again, sends Ack(id2) -> offline queue clears.
+        let (mut bob2_w, mut bob2_r, _b2tx, bob2_j) = spawn_reliable(ConnectionId(3));
+        let bob_token = auth
+            .issue_token("bob", Role::User, Duration::from_secs(60))
+            .unwrap();
+        bob2_w
+            .write_frame(&Frame::new(Message::Auth(AuthPayload {
+                username: "bob".to_string(),
+                token: bob_token,
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            bob2_r.read_frame().await.unwrap().unwrap().message,
+            Message::AuthOk(AuthOkPayload)
+        );
+        assert_eq!(
+            bob2_r.read_frame().await.unwrap().unwrap().message,
+            Message::PrivateMessage(
+                PrivateMessagePayload::new("bob", "unacked-before-drop").with_message_id(id2),
+            )
+        );
+        bob2_w
+            .write_frame(&Frame::new(Message::Ack(AckPayload { message_id: id2 })))
+            .await
+            .unwrap();
+        bob2_w
+            .write_frame(&Frame::new(Message::Ping(PingPayload)))
+            .await
+            .unwrap();
+        assert_eq!(
+            bob2_r.read_frame().await.unwrap().unwrap().message,
+            Message::Pong(PongPayload)
+        );
+        assert_eq!(storage.offline_message_count("bob").await.unwrap(), 0);
+
+        drop((alice_w, alice_r, bob2_w, bob2_r));
+        alice_j.await.unwrap().unwrap();
+        bob2_j.await.unwrap().unwrap();
     }
 }

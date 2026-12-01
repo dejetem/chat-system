@@ -8,9 +8,10 @@ use sqlx::{FromRow, PgConnection, PgPool};
 
 use crate::error::StorageError;
 use crate::models::{
-    NewPrivateMessage, NewRoomMessage, StoredMessage, StoredRoom, StoredUser, clamp_history_limit,
-    default_room_name, to_u64_id, validate_ciphertext, validate_optional_media_key, validate_role,
-    validate_room_id, validate_room_name, validate_username,
+    NewPrivateMessage, NewRoomMessage, PersistOutcome, StoredMessage, StoredRoom, StoredUser,
+    clamp_history_limit, default_room_name, to_u64_id, validate_ciphertext, validate_message_id,
+    validate_optional_client_msg_id, validate_optional_media_key, validate_role, validate_room_id,
+    validate_room_name, validate_username,
 };
 use crate::repository::ChatStorage;
 
@@ -66,6 +67,7 @@ struct MessageRow {
     recipient_username: Option<String>,
     body: Vec<u8>,
     media_key: Option<String>,
+    client_msg_id: Option<String>,
     created_at: DateTime<Utc>,
 }
 
@@ -85,6 +87,7 @@ impl TryFrom<MessageRow> for StoredMessage {
             recipient_username: row.recipient_username,
             ciphertext: row.body,
             media_key: row.media_key,
+            client_msg_id: row.client_msg_id,
             created_at: row.created_at,
         })
     }
@@ -223,6 +226,36 @@ async fn ensure_room_row(
     Ok(existing)
 }
 
+async fn select_message_by_sender_client_id(
+    conn: &mut PgConnection,
+    sender_id: i64,
+    client_msg_id: &str,
+) -> Result<StoredMessage, StorageError> {
+    let row = sqlx::query_as::<_, MessageRow>(
+        "SELECT \
+             m.message_id, \
+             m.sender_id, \
+             su.username AS sender_username, \
+             m.room_id, \
+             m.recipient_id, \
+             ru.username AS recipient_username, \
+             m.body, \
+             m.media_key, \
+             m.client_msg_id, \
+             m.created_at \
+         FROM messages m \
+         INNER JOIN users su ON su.id = m.sender_id \
+         LEFT JOIN users ru ON ru.id = m.recipient_id \
+         WHERE m.sender_id = $1 AND m.client_msg_id = $2",
+    )
+    .bind(sender_id)
+    .bind(client_msg_id)
+    .fetch_one(&mut *conn)
+    .await?;
+
+    row.try_into()
+}
+
 #[async_trait]
 impl ChatStorage for PgStorage {
     async fn upsert_user(&self, username: &str, role: &str) -> Result<StoredUser, StorageError> {
@@ -310,10 +343,18 @@ impl ChatStorage for PgStorage {
     }
 
     async fn store_room_message(&self, msg: NewRoomMessage) -> Result<StoredMessage, StorageError> {
+        Ok(self.store_room_message_idempotent(msg).await?.message)
+    }
+
+    async fn store_room_message_idempotent(
+        &self,
+        msg: NewRoomMessage,
+    ) -> Result<PersistOutcome, StorageError> {
         let sender_username = validate_username(&msg.sender_username)?;
         let room_id_i64 = validate_room_id(msg.room_id)?;
         validate_ciphertext(&msg.ciphertext)?;
         let media_key = validate_optional_media_key(msg.media_key.as_deref())?;
+        let client_msg_id = validate_optional_client_msg_id(msg.client_msg_id.as_deref())?;
         let fallback_room_name = default_room_name(msg.room_id);
 
         let mut tx = self.pool.begin().await?;
@@ -327,30 +368,48 @@ impl ChatStorage for PgStorage {
         )
         .await?;
 
-        let (message_id, created_at) = sqlx::query_as::<_, (i64, DateTime<Utc>)>(
-            "INSERT INTO messages (sender_id, room_id, body, media_key) \
-             VALUES ($1, $2, $3, $4) \
+        let inserted = sqlx::query_as::<_, (i64, DateTime<Utc>)>(
+            "INSERT INTO messages (sender_id, room_id, body, media_key, client_msg_id) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (sender_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING \
              RETURNING message_id, created_at",
         )
         .bind(sender_id)
         .bind(room_id_i64)
         .bind(&msg.ciphertext)
         .bind(&media_key)
-        .fetch_one(&mut *tx)
+        .bind(&client_msg_id)
+        .fetch_optional(&mut *tx)
         .await?;
 
+        if let Some((message_id, created_at)) = inserted {
+            tx.commit().await?;
+            return Ok(PersistOutcome {
+                message: StoredMessage {
+                    message_id: to_u64_id(message_id, "messages.message_id")?,
+                    sender_id,
+                    sender_username,
+                    room_id: Some(msg.room_id),
+                    recipient_id: None,
+                    recipient_username: None,
+                    ciphertext: msg.ciphertext,
+                    media_key,
+                    client_msg_id,
+                    created_at,
+                },
+                deduplicated: false,
+            });
+        }
+
+        let cid = client_msg_id.as_deref().ok_or_else(|| {
+            StorageError::Validation("unexpected insert conflict without client_msg_id".to_string())
+        })?;
+        let existing = select_message_by_sender_client_id(&mut tx, sender_id, cid).await?;
         tx.commit().await?;
 
-        Ok(StoredMessage {
-            message_id: to_u64_id(message_id, "messages.message_id")?,
-            sender_id,
-            sender_username,
-            room_id: Some(msg.room_id),
-            recipient_id: None,
-            recipient_username: None,
-            ciphertext: msg.ciphertext,
-            media_key,
-            created_at,
+        Ok(PersistOutcome {
+            message: existing,
+            deduplicated: true,
         })
     }
 
@@ -369,7 +428,7 @@ impl ChatStorage for PgStorage {
 
         let rows = sqlx::query_as::<_, MessageRow>(
             "SELECT message_id, sender_id, sender_username, room_id, recipient_id, \
-                    recipient_username, body, media_key, created_at \
+                    recipient_username, body, media_key, client_msg_id, created_at \
              FROM ( \
                  SELECT \
                      m.message_id, \
@@ -380,6 +439,7 @@ impl ChatStorage for PgStorage {
                      CAST(NULL AS TEXT) AS recipient_username, \
                      m.body, \
                      m.media_key, \
+                     m.client_msg_id, \
                      m.created_at \
                  FROM messages m \
                  INNER JOIN users su ON su.id = m.sender_id \
@@ -401,52 +461,150 @@ impl ChatStorage for PgStorage {
         &self,
         msg: NewPrivateMessage,
     ) -> Result<StoredMessage, StorageError> {
+        Ok(self.store_private_message_idempotent(msg).await?.message)
+    }
+
+    async fn store_private_message_idempotent(
+        &self,
+        msg: NewPrivateMessage,
+    ) -> Result<PersistOutcome, StorageError> {
         let sender_username = validate_username(&msg.sender_username)?;
         let recipient_username = validate_username(&msg.recipient_username)?;
         validate_ciphertext(&msg.ciphertext)?;
         let media_key = validate_optional_media_key(msg.media_key.as_deref())?;
+        let client_msg_id = validate_optional_client_msg_id(msg.client_msg_id.as_deref())?;
 
         let mut tx = self.pool.begin().await?;
         let sender_id = ensure_user_id(&mut tx, &sender_username).await?;
         let recipient_id = ensure_user_id(&mut tx, &recipient_username).await?;
 
-        let (message_id, created_at) = sqlx::query_as::<_, (i64, DateTime<Utc>)>(
-            "INSERT INTO messages (sender_id, recipient_id, body, media_key) \
-             VALUES ($1, $2, $3, $4) \
+        let inserted = sqlx::query_as::<_, (i64, DateTime<Utc>)>(
+            "INSERT INTO messages (sender_id, recipient_id, body, media_key, client_msg_id) \
+             VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (sender_id, client_msg_id) WHERE client_msg_id IS NOT NULL DO NOTHING \
              RETURNING message_id, created_at",
         )
         .bind(sender_id)
         .bind(recipient_id)
         .bind(&msg.ciphertext)
         .bind(&media_key)
-        .fetch_one(&mut *tx)
+        .bind(&client_msg_id)
+        .fetch_optional(&mut *tx)
         .await?;
 
-        if msg.queue_offline {
-            sqlx::query(
-                "INSERT INTO offline_messages (recipient_id, message_id) \
-                 VALUES ($1, $2) \
-                 ON CONFLICT (recipient_id, message_id) DO NOTHING",
-            )
-            .bind(recipient_id)
-            .bind(message_id)
-            .execute(&mut *tx)
-            .await?;
+        if let Some((message_id, created_at)) = inserted {
+            if msg.queue_offline {
+                sqlx::query(
+                    "INSERT INTO offline_messages (recipient_id, message_id) \
+                     VALUES ($1, $2) \
+                     ON CONFLICT (recipient_id, message_id) DO NOTHING",
+                )
+                .bind(recipient_id)
+                .bind(message_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            tx.commit().await?;
+
+            return Ok(PersistOutcome {
+                message: StoredMessage {
+                    message_id: to_u64_id(message_id, "messages.message_id")?,
+                    sender_id,
+                    sender_username,
+                    room_id: None,
+                    recipient_id: Some(recipient_id),
+                    recipient_username: Some(recipient_username),
+                    ciphertext: msg.ciphertext,
+                    media_key,
+                    client_msg_id,
+                    created_at,
+                },
+                deduplicated: false,
+            });
         }
 
+        let cid = client_msg_id.as_deref().ok_or_else(|| {
+            StorageError::Validation("unexpected insert conflict without client_msg_id".to_string())
+        })?;
+        let existing = select_message_by_sender_client_id(&mut tx, sender_id, cid).await?;
         tx.commit().await?;
 
-        Ok(StoredMessage {
-            message_id: to_u64_id(message_id, "messages.message_id")?,
-            sender_id,
-            sender_username,
-            room_id: None,
-            recipient_id: Some(recipient_id),
-            recipient_username: Some(recipient_username),
-            ciphertext: msg.ciphertext,
-            media_key,
-            created_at,
+        Ok(PersistOutcome {
+            message: existing,
+            deduplicated: true,
         })
+    }
+
+    async fn enqueue_offline_message(
+        &self,
+        recipient_username: &str,
+        message_id: u64,
+    ) -> Result<bool, StorageError> {
+        let recipient_username = validate_username(recipient_username)?;
+        let message_id_i64 = validate_message_id(message_id)?;
+
+        let mut tx = self.pool.begin().await?;
+        let exists = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE message_id = $1)",
+        )
+        .bind(message_id_i64)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exists {
+            tx.commit().await?;
+            return Ok(false);
+        }
+
+        let recipient_id = ensure_user_id(&mut tx, &recipient_username).await?;
+        let res = sqlx::query(
+            "INSERT INTO offline_messages (recipient_id, message_id) \
+             SELECT $1, $2 \
+             WHERE EXISTS (SELECT 1 FROM messages WHERE message_id = $2) \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM message_acks WHERE recipient_id = $1 AND message_id = $2 \
+               ) \
+             ON CONFLICT (recipient_id, message_id) DO NOTHING",
+        )
+        .bind(recipient_id)
+        .bind(message_id_i64)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn list_offline_messages(
+        &self,
+        recipient_username: &str,
+    ) -> Result<Vec<StoredMessage>, StorageError> {
+        let recipient_username = validate_username(recipient_username)?;
+
+        let rows = sqlx::query_as::<_, MessageRow>(
+            "SELECT \
+                 m.message_id, \
+                 m.sender_id, \
+                 su.username AS sender_username, \
+                 m.room_id, \
+                 m.recipient_id, \
+                 ru.username AS recipient_username, \
+                 m.body, \
+                 m.media_key, \
+                 m.client_msg_id, \
+                 m.created_at \
+             FROM offline_messages om \
+             INNER JOIN users ru ON ru.id = om.recipient_id \
+             INNER JOIN messages m ON m.message_id = om.message_id \
+             INNER JOIN users su ON su.id = m.sender_id \
+             WHERE ru.username = $1 \
+             ORDER BY m.message_id ASC",
+        )
+        .bind(&recipient_username)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(TryInto::try_into).collect()
     }
 
     async fn flush_offline_messages(
@@ -472,6 +630,7 @@ impl ChatStorage for PgStorage {
                  p.recipient_username, \
                  m.body, \
                  m.media_key, \
+                 m.client_msg_id, \
                  m.created_at \
              FROM popped p \
              INNER JOIN messages m ON m.message_id = p.message_id \
@@ -499,5 +658,71 @@ impl ChatStorage for PgStorage {
 
         usize::try_from(count)
             .map_err(|_| StorageError::Validation(format!("invalid negative count: {count}")))
+    }
+
+    async fn ack_message(
+        &self,
+        recipient_username: &str,
+        message_id: u64,
+    ) -> Result<bool, StorageError> {
+        let recipient_username = validate_username(recipient_username)?;
+        let message_id_i64 = validate_message_id(message_id)?;
+
+        let mut tx = self.pool.begin().await?;
+        let exists = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE message_id = $1)",
+        )
+        .bind(message_id_i64)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exists {
+            tx.commit().await?;
+            return Ok(false);
+        }
+
+        let recipient_id = ensure_user_id(&mut tx, &recipient_username).await?;
+        let ack_res = sqlx::query(
+            "INSERT INTO message_acks (recipient_id, message_id) \
+             VALUES ($1, $2) \
+             ON CONFLICT (recipient_id, message_id) DO NOTHING",
+        )
+        .bind(recipient_id)
+        .bind(message_id_i64)
+        .execute(&mut *tx)
+        .await?;
+
+        let _ =
+            sqlx::query("DELETE FROM offline_messages WHERE recipient_id = $1 AND message_id = $2")
+                .bind(recipient_id)
+                .bind(message_id_i64)
+                .execute(&mut *tx)
+                .await?;
+
+        tx.commit().await?;
+        Ok(ack_res.rows_affected() > 0)
+    }
+
+    async fn is_message_acked(
+        &self,
+        recipient_username: &str,
+        message_id: u64,
+    ) -> Result<bool, StorageError> {
+        let recipient_username = validate_username(recipient_username)?;
+        let message_id_i64 = validate_message_id(message_id)?;
+
+        let acked = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS ( \
+                 SELECT 1 \
+                 FROM message_acks ma \
+                 INNER JOIN users u ON u.id = ma.recipient_id \
+                 WHERE u.username = $1 AND ma.message_id = $2 \
+             )",
+        )
+        .bind(&recipient_username)
+        .bind(message_id_i64)
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(acked)
     }
 }
