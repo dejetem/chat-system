@@ -132,10 +132,10 @@ mod tests {
         writer.write_frame(&ping).await.unwrap();
         assert_eq!(reader.read_frame().await.unwrap(), Some(ping));
 
-        let room_msg = Frame::new(Message::RoomMessage(RoomMessagePayload {
-            room_id: 42,
-            message: "hello binary stream".to_string(),
-        }));
+        let room_msg = Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+            42,
+            "hello binary stream",
+        )));
         writer.write_frame(&room_msg).await.unwrap();
         assert_eq!(reader.read_frame().await.unwrap(), Some(room_msg));
     }
@@ -146,14 +146,8 @@ mod tests {
         let mut reader = FrameReader::new(server);
 
         let f1 = Frame::new(Message::Ping(PingPayload));
-        let f2 = Frame::new(Message::RoomMessage(RoomMessagePayload {
-            room_id: 7,
-            message: "first".to_string(),
-        }));
-        let f3 = Frame::new(Message::RoomMessage(RoomMessagePayload {
-            room_id: 9,
-            message: "second".to_string(),
-        }));
+        let f2 = Frame::new(Message::RoomMessage(RoomMessagePayload::new(7, "first")));
+        let f3 = Frame::new(Message::RoomMessage(RoomMessagePayload::new(9, "second")));
 
         let mut combined = Codec::encode(&f1).unwrap();
         combined.extend_from_slice(&Codec::encode(&f2).unwrap());
@@ -171,10 +165,10 @@ mod tests {
         let (mut client, server) = duplex(1024);
         let mut reader = FrameReader::new(server);
 
-        let frame = Frame::new(Message::RoomMessage(RoomMessagePayload {
-            room_id: 99,
-            message: "fragmented frame payload".to_string(),
-        }));
+        let frame = Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+            99,
+            "fragmented frame payload",
+        )));
         let bytes = Codec::encode(&frame).unwrap();
 
         let writer_task = tokio::spawn(async move {
@@ -218,10 +212,10 @@ mod tests {
         let (mut client, server) = duplex(128);
         let mut reader = FrameReader::new(server);
 
-        let frame = Frame::new(Message::RoomMessage(RoomMessagePayload {
-            room_id: 1,
-            message: "truncated".to_string(),
-        }));
+        let frame = Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+            1,
+            "truncated",
+        )));
         let bytes = Codec::encode(&frame).unwrap();
         client.write_all(&bytes[..HEADER_SIZE + 2]).await.unwrap();
         client.shutdown().await.unwrap();

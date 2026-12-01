@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Context;
 use auth::Authenticator;
 use cluster::{ClusterMembership, NodeInfo};
-use config::ServerConfig;
+use config::{ReliabilityConfig, ServerConfig};
 use protocol::{
     Frame, Message, PrivateMessagePayload, RoomMessagePayload, TypingIndicatorPayload, TypingTarget,
 };
@@ -18,8 +18,9 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::connection::{Connection, ConnectionId, DEFAULT_AUTH_TIMEOUT};
 use crate::presence::PresenceManager;
+use crate::reliability::IdempotencyStore;
 use crate::room::RoomManager;
-use crate::session::SessionRegistry;
+use crate::session::{DirectDelivery, SessionRegistry};
 
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -47,6 +48,8 @@ pub struct Server {
     room_manager: RoomManager,
     session_registry: SessionRegistry,
     presence_manager: PresenceManager,
+    reliability_config: ReliabilityConfig,
+    idempotency_store: IdempotencyStore,
     storage: Option<Arc<dyn ChatStorage>>,
     pubsub: Option<Arc<dyn PubSubBackend>>,
     cluster: Option<Arc<dyn ClusterMembership>>,
@@ -63,6 +66,8 @@ impl Server {
         authenticator: Arc<dyn Authenticator>,
     ) -> Self {
         let session_registry = SessionRegistry::for_node(node.node_id.clone());
+        let reliability_config = ReliabilityConfig::default();
+        let idempotency_store = IdempotencyStore::new(reliability_config.dedup_cache_capacity);
         Self {
             config,
             node,
@@ -70,6 +75,8 @@ impl Server {
             room_manager: RoomManager::new(),
             session_registry,
             presence_manager: PresenceManager::new(),
+            reliability_config,
+            idempotency_store,
             storage: None,
             pubsub: None,
             cluster: None,
@@ -157,6 +164,18 @@ impl Server {
         self
     }
 
+    /// Overrides the delivery reliability configuration applied to accepted connections.
+    pub fn with_reliability_config(mut self, config: ReliabilityConfig) -> Self {
+        self.idempotency_store = IdempotencyStore::new(config.dedup_cache_capacity);
+        self.reliability_config = config;
+        self
+    }
+
+    /// Returns a reference to the configured [`ReliabilityConfig`].
+    pub fn reliability_config(&self) -> &ReliabilityConfig {
+        &self.reliability_config
+    }
+
     /// Returns the number of currently active client connections.
     pub fn active_connections(&self) -> usize {
         self.active_connections.load(Ordering::Relaxed)
@@ -234,12 +253,14 @@ impl Server {
             let room_manager = self.room_manager.clone();
             let session_registry = self.session_registry.clone();
             let presence_manager = self.presence_manager.clone();
+            let storage = self.storage.clone();
             let relay_shutdown = shutdown_tx.subscribe();
             tokio::spawn(run_pubsub_relay(
                 local_node_id,
                 room_manager,
                 session_registry,
                 presence_manager,
+                storage,
                 events_rx,
                 relay_shutdown,
             ))
@@ -271,6 +292,8 @@ impl Server {
                             let room_manager = self.room_manager.clone();
                             let session_registry = self.session_registry.clone();
                             let presence_manager = self.presence_manager.clone();
+                            let reliability_config = self.reliability_config.clone();
+                            let idempotency_store = self.idempotency_store.clone();
                             let storage = self.storage.clone();
                             let pubsub = self.pubsub.clone();
                             let room_history_limit = self.room_history_limit;
@@ -288,6 +311,8 @@ impl Server {
                                     session_registry,
                                 )
                                 .with_presence_manager(presence_manager)
+                                .with_reliability_config(reliability_config)
+                                .with_idempotency_store(idempotency_store)
                                 .with_auth_timeout(auth_timeout)
                                 .with_room_history_limit(room_history_limit);
                                 if let Some(storage) = storage {
@@ -457,6 +482,7 @@ async fn run_pubsub_relay(
     room_manager: RoomManager,
     session_registry: SessionRegistry,
     presence_manager: PresenceManager,
+    storage: Option<Arc<dyn ChatStorage>>,
     mut events_rx: broadcast::Receiver<PubSubEnvelope>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -474,34 +500,55 @@ async fn run_pubsub_relay(
                     Ok(PubSubEnvelope::RoomBroadcast {
                         origin_node_id,
                         room_id,
+                        message_id,
                         message,
                         ..
                     }) => {
                         if origin_node_id == local_node_id {
                             continue;
                         }
-                        let frame = Frame::new(Message::RoomMessage(RoomMessagePayload {
-                            room_id,
-                            message,
-                        }));
+                        let frame = Frame::new(Message::RoomMessage(
+                            RoomMessagePayload::new(room_id, message).with_message_id(message_id),
+                        ));
                         room_manager.broadcast(room_id, frame, None).await;
                     }
                     Ok(PubSubEnvelope::DirectMessage {
                         target_node_id,
                         recipient_username,
+                        message_id,
                         message,
                         ..
                     }) => {
                         if target_node_id != local_node_id {
                             continue;
                         }
-                        let frame = Frame::new(Message::PrivateMessage(PrivateMessagePayload {
-                            recipient: recipient_username.clone(),
-                            message,
-                        }));
-                        session_registry
+                        let mut payload =
+                            PrivateMessagePayload::new(recipient_username.clone(), message);
+                        if let Some(id) = message_id {
+                            payload = payload.with_message_id(id);
+                        }
+                        let frame = Frame::new(Message::PrivateMessage(payload));
+                        let delivery = session_registry
                             .send_to_user(&recipient_username, frame, None)
                             .await;
+                        let delivered = match delivery {
+                            DirectDelivery::DeliveredLocal { delivered, .. } => delivered,
+                            DirectDelivery::RecipientNotLocal => 0,
+                        };
+                        if delivered == 0
+                            && let (Some(storage), Some(msg_id)) = (&storage, message_id)
+                            && let Err(err) = storage
+                                .enqueue_offline_message(&recipient_username, msg_id)
+                                .await
+                        {
+                            tracing::warn!(
+                                node_id = %local_node_id,
+                                %recipient_username,
+                                message_id = msg_id,
+                                error = %err,
+                                "failed to enqueue undelivered relayed direct message offline"
+                            );
+                        }
                     }
                     Ok(PubSubEnvelope::PresenceUpdate {
                         username,

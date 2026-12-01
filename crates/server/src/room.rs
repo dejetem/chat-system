@@ -233,10 +233,7 @@ mod tests {
     }
 
     fn room_frame(room_id: u64, text: &str) -> Frame {
-        Frame::new(Message::RoomMessage(RoomMessagePayload {
-            room_id,
-            message: text.to_string(),
-        }))
+        Frame::new(Message::RoomMessage(RoomMessagePayload::new(room_id, text)))
     }
 
     #[test]
