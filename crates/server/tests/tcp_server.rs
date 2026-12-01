@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use auth::{Claims, JwtAuthenticator, Role};
 use cluster::{ClusterEvent, ClusterMembership, InMemoryClusterHub, NodeInfo};
-use config::ServerConfig;
+use config::{ReliabilityConfig, ServerConfig};
 use protocol::{
     AckPayload, AuthFailedPayload, AuthOkPayload, AuthPayload, Frame, HEADER_SIZE, JoinRoomPayload,
     LeaveRoomPayload, MAGIC, Message, MessageType, PingPayload, PongPayload, PresenceQueryPayload,
@@ -39,6 +39,7 @@ async fn spawn_test_server() -> TestServer {
         storage::DEFAULT_HISTORY_LIMIT,
         None,
         None,
+        None,
     )
     .await
 }
@@ -47,7 +48,30 @@ async fn spawn_test_server_with_storage(
     storage: Arc<dyn ChatStorage>,
     room_history_limit: usize,
 ) -> TestServer {
-    spawn_test_server_internal("test-node", Some(storage), room_history_limit, None, None).await
+    spawn_test_server_internal(
+        "test-node",
+        Some(storage),
+        room_history_limit,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+async fn spawn_test_server_with_reliability(
+    storage: Arc<dyn ChatStorage>,
+    reliability: ReliabilityConfig,
+) -> TestServer {
+    spawn_test_server_internal(
+        "test-node",
+        Some(storage),
+        storage::DEFAULT_HISTORY_LIMIT,
+        None,
+        None,
+        Some(reliability),
+    )
+    .await
 }
 
 async fn spawn_cluster_node(
@@ -60,6 +84,7 @@ async fn spawn_cluster_node(
         Some(storage),
         storage::DEFAULT_HISTORY_LIMIT,
         Some(pubsub),
+        None,
         None,
     )
     .await
@@ -77,6 +102,7 @@ async fn spawn_cluster_node_with_membership(
         storage::DEFAULT_HISTORY_LIMIT,
         Some(pubsub),
         Some(cluster),
+        None,
     )
     .await
 }
@@ -87,6 +113,7 @@ async fn spawn_test_server_internal(
     room_history_limit: usize,
     pubsub: Option<Arc<dyn PubSubBackend>>,
     cluster: Option<Arc<dyn ClusterMembership>>,
+    reliability: Option<ReliabilityConfig>,
 ) -> TestServer {
     let config = ServerConfig {
         host: "127.0.0.1".to_string(),
@@ -108,6 +135,9 @@ async fn spawn_test_server_internal(
     }
     if let Some(cluster) = cluster {
         server = server.with_cluster(cluster);
+    }
+    if let Some(reliability) = reliability {
+        server = server.with_reliability_config(reliability);
     }
     let listener = server.bind().await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -520,39 +550,39 @@ async fn tcp_room_broadcast_multi_room_isolation_and_leave() {
     );
 
     // Alice broadcasts to room 1 -> Bob receives it; Carol does not.
-    let room1_msg = RoomMessagePayload {
-        room_id: 1,
-        message: "room 1 hello".to_string(),
-    };
+    let room1_msg = RoomMessagePayload::new(1, "room 1 hello");
     alice_writer
         .write_frame(&Frame::new(Message::RoomMessage(room1_msg.clone())))
         .await
         .unwrap();
-    match alice_reader.read_frame().await.unwrap().unwrap().message {
-        Message::Ack(ack) => assert!(ack.message_id >= 1),
+    let msg1_id = match alice_reader.read_frame().await.unwrap().unwrap().message {
+        Message::Ack(ack) => {
+            assert!(ack.message_id >= 1);
+            ack.message_id
+        }
         other => panic!("expected Ack, got {other:?}"),
-    }
+    };
     assert_eq!(
         bob_reader.read_frame().await.unwrap().unwrap().message,
-        Message::RoomMessage(room1_msg)
+        Message::RoomMessage(room1_msg.with_message_id(msg1_id))
     );
 
     // Carol broadcasts to room 2 -> Bob receives it; verify Carol received no room 1 leak first.
-    let room2_msg = RoomMessagePayload {
-        room_id: 2,
-        message: "room 2 hello".to_string(),
-    };
+    let room2_msg = RoomMessagePayload::new(2, "room 2 hello");
     carol_writer
         .write_frame(&Frame::new(Message::RoomMessage(room2_msg.clone())))
         .await
         .unwrap();
-    match carol_reader.read_frame().await.unwrap().unwrap().message {
-        Message::Ack(ack) => assert!(ack.message_id >= 1),
+    let msg2_id = match carol_reader.read_frame().await.unwrap().unwrap().message {
+        Message::Ack(ack) => {
+            assert!(ack.message_id >= 1);
+            ack.message_id
+        }
         other => panic!("expected Ack, got {other:?}"),
-    }
+    };
     assert_eq!(
         bob_reader.read_frame().await.unwrap().unwrap().message,
-        Message::RoomMessage(room2_msg)
+        Message::RoomMessage(room2_msg.with_message_id(msg2_id))
     );
 
     // Bob leaves room 1.
@@ -569,10 +599,10 @@ async fn tcp_room_broadcast_multi_room_isolation_and_leave() {
 
     // Alice sends another message to room 1 -> Bob should not receive it.
     alice_writer
-        .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload {
-            room_id: 1,
-            message: "after bob left".to_string(),
-        })))
+        .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+            1,
+            "after bob left",
+        ))))
         .await
         .unwrap();
     match alice_reader.read_frame().await.unwrap().unwrap().message {
@@ -676,18 +706,18 @@ async fn tcp_private_message_routing_multi_device_and_offline_404() {
         connect_authenticated_client(addr, &auth, "carol").await;
 
     // 1. Bob sends a DM to Alice -> Bob gets Ack, both Alice devices receive DM, Carol receives nothing.
-    let bob_to_alice = PrivateMessagePayload {
-        recipient: "alice".to_string(),
-        message: "hi alice on both devices".to_string(),
-    };
+    let bob_to_alice = PrivateMessagePayload::new("alice", "hi alice on both devices");
     bob_writer
         .write_frame(&Frame::new(Message::PrivateMessage(bob_to_alice.clone())))
         .await
         .unwrap();
-    match bob_reader.read_frame().await.unwrap().unwrap().message {
-        Message::Ack(ack) => assert!(ack.message_id >= 1),
+    let msg1_id = match bob_reader.read_frame().await.unwrap().unwrap().message {
+        Message::Ack(ack) => {
+            assert!(ack.message_id >= 1);
+            ack.message_id
+        }
         other => panic!("expected Ack, got {other:?}"),
-    }
+    };
     assert_eq!(
         alice_laptop_reader
             .read_frame()
@@ -695,7 +725,7 @@ async fn tcp_private_message_routing_multi_device_and_offline_404() {
             .unwrap()
             .unwrap()
             .message,
-        Message::PrivateMessage(bob_to_alice.clone())
+        Message::PrivateMessage(bob_to_alice.clone().with_message_id(msg1_id))
     );
     assert_eq!(
         alice_phone_reader
@@ -704,7 +734,7 @@ async fn tcp_private_message_routing_multi_device_and_offline_404() {
             .unwrap()
             .unwrap()
             .message,
-        Message::PrivateMessage(bob_to_alice)
+        Message::PrivateMessage(bob_to_alice.with_message_id(msg1_id))
     );
 
     carol_writer
@@ -717,26 +747,26 @@ async fn tcp_private_message_routing_multi_device_and_offline_404() {
     );
 
     // 2. Alice laptop sends a DM to Alice -> laptop gets Ack (no self-echo), phone receives DM.
-    let laptop_to_phone = PrivateMessagePayload {
-        recipient: "alice".to_string(),
-        message: "sync note".to_string(),
-    };
+    let laptop_to_phone = PrivateMessagePayload::new("alice", "sync note");
     alice_laptop_writer
         .write_frame(&Frame::new(Message::PrivateMessage(
             laptop_to_phone.clone(),
         )))
         .await
         .unwrap();
-    match alice_laptop_reader
+    let msg2_id = match alice_laptop_reader
         .read_frame()
         .await
         .unwrap()
         .unwrap()
         .message
     {
-        Message::Ack(ack) => assert!(ack.message_id >= 1),
+        Message::Ack(ack) => {
+            assert!(ack.message_id >= 1);
+            ack.message_id
+        }
         other => panic!("expected Ack, got {other:?}"),
-    }
+    };
     assert_eq!(
         alice_phone_reader
             .read_frame()
@@ -744,7 +774,7 @@ async fn tcp_private_message_routing_multi_device_and_offline_404() {
             .unwrap()
             .unwrap()
             .message,
-        Message::PrivateMessage(laptop_to_phone)
+        Message::PrivateMessage(laptop_to_phone.with_message_id(msg2_id))
     );
 
     alice_laptop_writer
@@ -764,10 +794,7 @@ async fn tcp_private_message_routing_multi_device_and_offline_404() {
     // 3. Bob sends a DM to offline user -> Error(404).
     bob_writer
         .write_frame(&Frame::new(Message::PrivateMessage(
-            PrivateMessagePayload {
-                recipient: "offline-user".to_string(),
-                message: "hello?".to_string(),
-            },
+            PrivateMessagePayload::new("offline-user", "hello?"),
         )))
         .await
         .unwrap();
@@ -863,16 +890,19 @@ async fn tcp_room_join_replays_persisted_ciphertext_history() {
     );
 
     // Send 3 ciphertexts while room_history_limit is 2.
+    let mut sent_ids = Vec::new();
     for body in ["cipher-old", "cipher-mid", "cipher-new"] {
         alice_writer
-            .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload {
-                room_id: 55,
-                message: body.to_string(),
-            })))
+            .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+                55, body,
+            ))))
             .await
             .unwrap();
         match alice_reader.read_frame().await.unwrap().unwrap().message {
-            Message::Ack(ack) => assert!(ack.message_id >= 1),
+            Message::Ack(ack) => {
+                assert!(ack.message_id >= 1);
+                sent_ids.push(ack.message_id);
+            }
             other => panic!("expected Ack, got {other:?}"),
         }
     }
@@ -892,13 +922,12 @@ async fn tcp_room_join_replays_persisted_ciphertext_history() {
         Message::Ack(AckPayload { message_id: 55 })
     );
 
-    for expected in ["cipher-mid", "cipher-new"] {
+    for (idx, expected) in ["cipher-mid", "cipher-new"].iter().enumerate() {
         assert_eq!(
             bob_reader.read_frame().await.unwrap().unwrap().message,
-            Message::RoomMessage(RoomMessagePayload {
-                room_id: 55,
-                message: expected.to_string(),
-            })
+            Message::RoomMessage(
+                RoomMessagePayload::new(55, *expected).with_message_id(sent_ids[idx + 1]),
+            )
         );
     }
 
@@ -924,34 +953,47 @@ async fn tcp_offline_private_messages_flushed_on_reconnect() {
     let (mut alice_reader, mut alice_writer) =
         connect_authenticated_client(addr, &auth, "alice").await;
 
+    let mut queued_ids = Vec::new();
     for body in ["queued-cipher-1", "queued-cipher-2"] {
         alice_writer
             .write_frame(&Frame::new(Message::PrivateMessage(
-                PrivateMessagePayload {
-                    recipient: "bob".to_string(),
-                    message: body.to_string(),
-                },
+                PrivateMessagePayload::new("bob", body),
             )))
             .await
             .unwrap();
         match alice_reader.read_frame().await.unwrap().unwrap().message {
-            Message::Ack(ack) => assert!(ack.message_id >= 1),
+            Message::Ack(ack) => {
+                assert!(ack.message_id >= 1);
+                queued_ids.push(ack.message_id);
+            }
             other => panic!("expected Ack, got {other:?}"),
         }
     }
     assert_eq!(storage.offline_message_count("bob").await.unwrap(), 2);
 
-    // Bob connects and authenticates -> immediately receives queued DMs after AuthOk.
-    let (mut bob_reader, bob_writer) = connect_authenticated_client(addr, &auth, "bob").await;
-    for expected in ["queued-cipher-1", "queued-cipher-2"] {
+    // Bob connects and authenticates -> immediately receives queued DMs after AuthOk, and acks them.
+    let (mut bob_reader, mut bob_writer) = connect_authenticated_client(addr, &auth, "bob").await;
+    for (idx, expected) in ["queued-cipher-1", "queued-cipher-2"].iter().enumerate() {
+        let msg_id = queued_ids[idx];
         assert_eq!(
             bob_reader.read_frame().await.unwrap().unwrap().message,
-            Message::PrivateMessage(PrivateMessagePayload {
-                recipient: "bob".to_string(),
-                message: expected.to_string(),
-            })
+            Message::PrivateMessage(
+                PrivateMessagePayload::new("bob", *expected).with_message_id(msg_id),
+            )
         );
+        bob_writer
+            .write_frame(&Frame::new(Message::Ack(AckPayload { message_id: msg_id })))
+            .await
+            .unwrap();
     }
+    bob_writer
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
+    );
     assert_eq!(storage.offline_message_count("bob").await.unwrap(), 0);
 
     // Reconnecting again yields no duplicate replays.
@@ -1022,10 +1064,7 @@ async fn tcp_cross_node_room_broadcast_and_dynamic_unsubscribe() {
     assert!(hub.is_node_subscribed_to_room("node-2", 88));
 
     // Alice sends a RoomMessage on node-1 -> Bob on node-2 receives it, DB stores 1 copy, Alice gets Ack with no echo.
-    let msg1 = RoomMessagePayload {
-        room_id: 77,
-        message: "cipher-cross-node-1".to_string(),
-    };
+    let msg1 = RoomMessagePayload::new(77, "cipher-cross-node-1");
     alice_writer
         .write_frame(&Frame::new(Message::RoomMessage(msg1.clone())))
         .await
@@ -1036,7 +1075,7 @@ async fn tcp_cross_node_room_broadcast_and_dynamic_unsubscribe() {
     }
     assert_eq!(
         bob_reader.read_frame().await.unwrap().unwrap().message,
-        Message::RoomMessage(msg1)
+        Message::RoomMessage(msg1.with_message_id(1))
     );
     assert_eq!(storage.all_messages().len(), 1);
 
@@ -1110,14 +1149,11 @@ async fn tcp_cross_node_private_message_and_cluster_offline_fallback() {
 
     let (mut alice_reader, mut alice_writer) =
         connect_authenticated_client(node1.addr, &node1.auth, "alice").await;
-    let (mut bob_reader, bob_writer) =
+    let (mut bob_reader, mut bob_writer) =
         connect_authenticated_client(node2.addr, &node2.auth, "bob").await;
 
-    // 1. Live cross-node DM: Alice (node-1) -> Bob (node-2). Not buffered offline.
-    let live_dm = PrivateMessagePayload {
-        recipient: "bob".to_string(),
-        message: "cipher-cross-node-live-dm".to_string(),
-    };
+    // 1. Live cross-node DM: Alice (node-1) -> Bob (node-2) + Ack(1). Not buffered offline.
+    let live_dm = PrivateMessagePayload::new("bob", "cipher-cross-node-live-dm");
     alice_writer
         .write_frame(&Frame::new(Message::PrivateMessage(live_dm.clone())))
         .await
@@ -1128,7 +1164,19 @@ async fn tcp_cross_node_private_message_and_cluster_offline_fallback() {
     }
     assert_eq!(
         bob_reader.read_frame().await.unwrap().unwrap().message,
-        Message::PrivateMessage(live_dm)
+        Message::PrivateMessage(live_dm.with_message_id(1))
+    );
+    bob_writer
+        .write_frame(&Frame::new(Message::Ack(AckPayload { message_id: 1 })))
+        .await
+        .unwrap();
+    bob_writer
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
     );
     assert_eq!(storage.offline_message_count("bob").await.unwrap(), 0);
 
@@ -1143,10 +1191,7 @@ async fn tcp_cross_node_private_message_and_cluster_offline_fallback() {
     .await
     .expect("timed out waiting for Bob's node-2 session unregister");
 
-    let offline_dm = PrivateMessagePayload {
-        recipient: "bob".to_string(),
-        message: "cipher-while-bob-offline".to_string(),
-    };
+    let offline_dm = PrivateMessagePayload::new("bob", "cipher-while-bob-offline");
     alice_writer
         .write_frame(&Frame::new(Message::PrivateMessage(offline_dm.clone())))
         .await
@@ -1157,12 +1202,24 @@ async fn tcp_cross_node_private_message_and_cluster_offline_fallback() {
     }
     assert_eq!(storage.offline_message_count("bob").await.unwrap(), 1);
 
-    // 3. Bob reconnects on node-1 -> immediately receives buffered DM right after AuthOk.
-    let (mut bob_n1_reader, bob_n1_writer) =
+    // 3. Bob reconnects on node-1 -> immediately receives buffered DM right after AuthOk and acks it.
+    let (mut bob_n1_reader, mut bob_n1_writer) =
         connect_authenticated_client(node1.addr, &node1.auth, "bob").await;
     assert_eq!(
         bob_n1_reader.read_frame().await.unwrap().unwrap().message,
-        Message::PrivateMessage(offline_dm)
+        Message::PrivateMessage(offline_dm.with_message_id(2))
+    );
+    bob_n1_writer
+        .write_frame(&Frame::new(Message::Ack(AckPayload { message_id: 2 })))
+        .await
+        .unwrap();
+    bob_n1_writer
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_n1_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
     );
     assert_eq!(storage.offline_message_count("bob").await.unwrap(), 0);
 
@@ -1281,25 +1338,37 @@ async fn tcp_cluster_node_discovery_heartbeat_and_dead_node_cleanup() {
     .expect("timed out waiting for dead-node expiry event and session cleanup");
 
     // Subsequent DM to Bob queues cleanly offline and delivers when Bob reconnects to node-1.
-    let dm = PrivateMessagePayload {
-        recipient: "bob".to_string(),
-        message: "cipher-after-node2-crash".to_string(),
-    };
+    let dm = PrivateMessagePayload::new("bob", "cipher-after-node2-crash");
     alice_writer
         .write_frame(&Frame::new(Message::PrivateMessage(dm.clone())))
         .await
         .unwrap();
-    match alice_reader.read_frame().await.unwrap().unwrap().message {
-        Message::Ack(ack) => assert!(ack.message_id >= 1),
+    let dm_id = match alice_reader.read_frame().await.unwrap().unwrap().message {
+        Message::Ack(ack) => {
+            assert!(ack.message_id >= 1);
+            ack.message_id
+        }
         other => panic!("expected Ack, got {other:?}"),
-    }
+    };
     assert_eq!(storage.offline_message_count("bob").await.unwrap(), 1);
 
-    let (mut bob_n1_reader, bob_n1_writer) =
+    let (mut bob_n1_reader, mut bob_n1_writer) =
         connect_authenticated_client(node1.addr, &node1.auth, "bob").await;
     assert_eq!(
         bob_n1_reader.read_frame().await.unwrap().unwrap().message,
-        Message::PrivateMessage(dm)
+        Message::PrivateMessage(dm.with_message_id(dm_id))
+    );
+    bob_n1_writer
+        .write_frame(&Frame::new(Message::Ack(AckPayload { message_id: dm_id })))
+        .await
+        .unwrap();
+    bob_n1_writer
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_n1_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
     );
     assert_eq!(storage.offline_message_count("bob").await.unwrap(), 0);
 
@@ -1627,4 +1696,429 @@ async fn tcp_cross_node_ephemeral_room_and_direct_typing_indicators() {
     node2.shutdown_tx.send(()).unwrap();
     node1.server_handle.await.unwrap().unwrap();
     node2.server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tcp_at_least_once_retry_client_ack_and_unacked_disconnect_requeue() {
+    let storage = Arc::new(InMemoryStorage::new());
+    let reliability = ReliabilityConfig {
+        ack_timeout_ms: 40,
+        max_retries: 2,
+        max_retry_backoff_ms: 80,
+        ..ReliabilityConfig::default()
+    };
+    let TestServer {
+        addr,
+        auth,
+        active_connections,
+        shutdown_tx,
+        server_handle,
+        ..
+    } = spawn_test_server_with_reliability(storage.clone() as Arc<dyn ChatStorage>, reliability)
+        .await;
+
+    let (mut alice_reader, mut alice_writer) =
+        connect_authenticated_client(addr, &auth, "alice").await;
+    let (mut bob_reader, mut bob_writer) = connect_authenticated_client(addr, &auth, "bob").await;
+
+    // 1. Alice sends DM 1; Bob ignores first delivery -> receives retry carrying same message_id.
+    let dm1 = PrivateMessagePayload::new("bob", "cipher-retry-dm-1");
+    alice_writer
+        .write_frame(&Frame::new(Message::PrivateMessage(dm1.clone())))
+        .await
+        .unwrap();
+    let id1 = match alice_reader.read_frame().await.unwrap().unwrap().message {
+        Message::Ack(ack) => ack.message_id,
+        other => panic!("expected Ack, got {other:?}"),
+    };
+    let expected1 = Message::PrivateMessage(dm1.with_message_id(id1));
+    assert_eq!(
+        bob_reader.read_frame().await.unwrap().unwrap().message,
+        expected1
+    );
+    assert_eq!(storage.offline_message_count("bob").await.unwrap(), 1);
+
+    let retry = tokio::time::timeout(Duration::from_secs(2), bob_reader.read_frame())
+        .await
+        .expect("timed out waiting for live TCP DM retry")
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.message, expected1);
+
+    // 2. Bob sends Message::Ack(id1) twice (idempotent) -> durable ack recorded & retries stop.
+    for _ in 0..2 {
+        bob_writer
+            .write_frame(&Frame::new(Message::Ack(AckPayload { message_id: id1 })))
+            .await
+            .unwrap();
+    }
+    bob_writer
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
+    );
+    assert!(storage.is_message_acked("bob", id1).await.unwrap());
+    assert_eq!(storage.offline_message_count("bob").await.unwrap(), 0);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    bob_writer
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
+    );
+
+    // 3. Alice sends DM 2; Bob receives it and disconnects WITHOUT acking -> re-queued offline.
+    let dm2 = PrivateMessagePayload::new("bob", "cipher-unacked-disconnect");
+    alice_writer
+        .write_frame(&Frame::new(Message::PrivateMessage(dm2.clone())))
+        .await
+        .unwrap();
+    let id2 = match alice_reader.read_frame().await.unwrap().unwrap().message {
+        Message::Ack(ack) => ack.message_id,
+        other => panic!("expected Ack, got {other:?}"),
+    };
+    let expected2 = Message::PrivateMessage(dm2.with_message_id(id2));
+    assert_eq!(
+        bob_reader.read_frame().await.unwrap().unwrap().message,
+        expected2
+    );
+
+    drop((bob_writer, bob_reader));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while storage.offline_message_count("bob").await.unwrap() != 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for unacked DM re-queue on disconnect");
+
+    // 4. Bob reconnects -> receives DM 2 again, sends Ack(id2) -> offline queue empties cleanly.
+    let (mut bob2_reader, mut bob2_writer) = connect_authenticated_client(addr, &auth, "bob").await;
+    assert_eq!(
+        bob2_reader.read_frame().await.unwrap().unwrap().message,
+        expected2
+    );
+    bob2_writer
+        .write_frame(&Frame::new(Message::Ack(AckPayload { message_id: id2 })))
+        .await
+        .unwrap();
+    bob2_writer
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob2_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
+    );
+    assert_eq!(storage.offline_message_count("bob").await.unwrap(), 0);
+    assert!(storage.is_message_acked("bob", id2).await.unwrap());
+
+    drop((alice_writer, alice_reader, bob2_writer, bob2_reader));
+    wait_for_zero_connections(&active_connections).await;
+
+    shutdown_tx.send(()).unwrap();
+    server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tcp_cross_node_sender_idempotency_and_multi_device_ack_suppression() {
+    let storage = Arc::new(InMemoryStorage::new());
+    let hub = InMemoryPubSubHub::default();
+    let pubsub1 = Arc::new(hub.node("node-1"));
+    let pubsub2 = Arc::new(hub.node("node-2"));
+
+    let node1 = spawn_cluster_node(
+        "node-1",
+        storage.clone() as Arc<dyn ChatStorage>,
+        pubsub1.clone() as Arc<dyn PubSubBackend>,
+    )
+    .await;
+    let node2 = spawn_cluster_node(
+        "node-2",
+        storage.clone() as Arc<dyn ChatStorage>,
+        pubsub2.clone() as Arc<dyn PubSubBackend>,
+    )
+    .await;
+
+    let (mut alice_reader, mut alice_writer) =
+        connect_authenticated_client(node1.addr, &node1.auth, "alice").await;
+    let (mut bob_reader, mut bob_writer) =
+        connect_authenticated_client(node2.addr, &node2.auth, "bob").await;
+
+    for (r, w) in [
+        (&mut alice_reader, &mut alice_writer),
+        (&mut bob_reader, &mut bob_writer),
+    ] {
+        w.write_frame(&Frame::new(Message::JoinRoom(JoinRoomPayload {
+            room_id: 77,
+        })))
+        .await
+        .unwrap();
+        assert_eq!(
+            r.read_frame().await.unwrap().unwrap().message,
+            Message::Ack(AckPayload { message_id: 77 })
+        );
+    }
+
+    // 1. Alice sends RoomMessage + PrivateMessage with client_msg_id on node-1.
+    let room_send =
+        RoomMessagePayload::new(77, "room-idempotent").with_client_msg_id("cross-room-1");
+    alice_writer
+        .write_frame(&Frame::new(Message::RoomMessage(room_send.clone())))
+        .await
+        .unwrap();
+    let r_id = match alice_reader.read_frame().await.unwrap().unwrap().message {
+        Message::Ack(ack) => ack.message_id,
+        other => panic!("expected Ack, got {other:?}"),
+    };
+    assert_eq!(
+        bob_reader.read_frame().await.unwrap().unwrap().message,
+        Message::RoomMessage(RoomMessagePayload::new(77, "room-idempotent").with_message_id(r_id))
+    );
+
+    let dm_send =
+        PrivateMessagePayload::new("bob", "dm-idempotent").with_client_msg_id("cross-dm-1");
+    alice_writer
+        .write_frame(&Frame::new(Message::PrivateMessage(dm_send.clone())))
+        .await
+        .unwrap();
+    let dm_id = match alice_reader.read_frame().await.unwrap().unwrap().message {
+        Message::Ack(ack) => ack.message_id,
+        other => panic!("expected Ack, got {other:?}"),
+    };
+    assert_eq!(
+        bob_reader.read_frame().await.unwrap().unwrap().message,
+        Message::PrivateMessage(
+            PrivateMessagePayload::new("bob", "dm-idempotent").with_message_id(dm_id),
+        )
+    );
+    bob_writer
+        .write_frame(&Frame::new(Message::Ack(AckPayload { message_id: dm_id })))
+        .await
+        .unwrap();
+    bob_writer
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
+    );
+
+    // 2. Alice disconnects from node-1, reconnects to node-2, and retries BOTH client_msg_ids.
+    drop((alice_writer, alice_reader));
+    wait_for_zero_connections(&node1.active_connections).await;
+
+    let (mut alice2_reader, mut alice2_writer) =
+        connect_authenticated_client(node2.addr, &node2.auth, "alice").await;
+    alice2_writer
+        .write_frame(&Frame::new(Message::JoinRoom(JoinRoomPayload {
+            room_id: 77,
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice2_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(AckPayload { message_id: 77 })
+    );
+    // Replay latest room history includes message r_id cleanly before retrying.
+    assert_eq!(
+        alice2_reader.read_frame().await.unwrap().unwrap().message,
+        Message::RoomMessage(RoomMessagePayload::new(77, "room-idempotent").with_message_id(r_id))
+    );
+
+    alice2_writer
+        .write_frame(&Frame::new(Message::RoomMessage(room_send)))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice2_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(AckPayload { message_id: r_id })
+    );
+
+    alice2_writer
+        .write_frame(&Frame::new(Message::PrivateMessage(dm_send)))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice2_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(AckPayload { message_id: dm_id })
+    );
+
+    assert_eq!(storage.all_messages().len(), 2);
+    bob_writer
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
+    );
+
+    // 3. Multi-device Bob (Device 1 on node-2, Device 2 on node-1): Device 1 acks -> Device 2
+    //    disconnecting without acking must NOT re-queue already-acked DM.
+    let (mut bob2_reader, bob2_writer) =
+        connect_authenticated_client(node1.addr, &node1.auth, "bob").await;
+
+    alice2_writer
+        .write_frame(&Frame::new(Message::PrivateMessage(
+            PrivateMessagePayload::new("bob", "multi-device-ack-test"),
+        )))
+        .await
+        .unwrap();
+    let id3 = match alice2_reader.read_frame().await.unwrap().unwrap().message {
+        Message::Ack(ack) => ack.message_id,
+        other => panic!("expected Ack, got {other:?}"),
+    };
+    let expected3 = Message::PrivateMessage(
+        PrivateMessagePayload::new("bob", "multi-device-ack-test").with_message_id(id3),
+    );
+    assert_eq!(
+        bob_reader.read_frame().await.unwrap().unwrap().message,
+        expected3
+    );
+    assert_eq!(
+        bob2_reader.read_frame().await.unwrap().unwrap().message,
+        expected3
+    );
+
+    bob_writer
+        .write_frame(&Frame::new(Message::Ack(AckPayload { message_id: id3 })))
+        .await
+        .unwrap();
+    bob_writer
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
+    );
+    assert!(storage.is_message_acked("bob", id3).await.unwrap());
+
+    drop((bob2_writer, bob2_reader));
+    wait_for_zero_connections(&node1.active_connections).await;
+    assert_eq!(storage.offline_message_count("bob").await.unwrap(), 0);
+
+    // Connecting a fresh Bob device receives no duplicate replay of id3.
+    let (mut bob3_reader, mut bob3_writer) =
+        connect_authenticated_client(node1.addr, &node1.auth, "bob").await;
+    bob3_writer
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob3_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
+    );
+
+    drop((
+        alice2_writer,
+        alice2_reader,
+        bob_writer,
+        bob_reader,
+        bob3_writer,
+        bob3_reader,
+    ));
+    wait_for_zero_connections(&node1.active_connections).await;
+    wait_for_zero_connections(&node2.active_connections).await;
+
+    node1.shutdown_tx.send(()).unwrap();
+    node2.shutdown_tx.send(()).unwrap();
+    node1.server_handle.await.unwrap().unwrap();
+    node2.server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tcp_retry_exhaustion_requeues_private_message_offline() {
+    let storage = Arc::new(InMemoryStorage::new());
+    let reliability = ReliabilityConfig {
+        ack_timeout_ms: 30,
+        max_retries: 1,
+        max_retry_backoff_ms: 60,
+        ..ReliabilityConfig::default()
+    };
+    let TestServer {
+        addr,
+        auth,
+        active_connections,
+        shutdown_tx,
+        server_handle,
+        ..
+    } = spawn_test_server_with_reliability(storage.clone() as Arc<dyn ChatStorage>, reliability)
+        .await;
+
+    let (mut alice_reader, mut alice_writer) =
+        connect_authenticated_client(addr, &auth, "alice").await;
+    let (mut bob_reader, mut bob_writer) = connect_authenticated_client(addr, &auth, "bob").await;
+
+    let dm = PrivateMessagePayload::new("bob", "exhaust-me");
+    alice_writer
+        .write_frame(&Frame::new(Message::PrivateMessage(dm.clone())))
+        .await
+        .unwrap();
+    let msg_id = match alice_reader.read_frame().await.unwrap().unwrap().message {
+        Message::Ack(ack) => ack.message_id,
+        other => panic!("expected Ack, got {other:?}"),
+    };
+    let expected = Message::PrivateMessage(dm.with_message_id(msg_id));
+    assert_eq!(storage.offline_message_count("bob").await.unwrap(), 1);
+
+    // Initial delivery + 1 retry while connected and ignoring acks.
+    assert_eq!(
+        bob_reader.read_frame().await.unwrap().unwrap().message,
+        expected
+    );
+    let retry = tokio::time::timeout(Duration::from_secs(2), bob_reader.read_frame())
+        .await
+        .expect("timed out waiting for single retry")
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.message, expected);
+
+    // After max_retries == 1 expires, further retries stop and the DM remains durably queued offline.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    bob_writer
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
+    );
+    assert_eq!(storage.offline_message_count("bob").await.unwrap(), 1);
+
+    drop((bob_writer, bob_reader));
+
+    // Reconnecting delivers the re-queued DM until Bob acks it.
+    let (mut bob2_reader, mut bob2_writer) = connect_authenticated_client(addr, &auth, "bob").await;
+    assert_eq!(
+        bob2_reader.read_frame().await.unwrap().unwrap().message,
+        expected
+    );
+    bob2_writer
+        .write_frame(&Frame::new(Message::Ack(AckPayload { message_id: msg_id })))
+        .await
+        .unwrap();
+    bob2_writer
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob2_reader.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
+    );
+    assert_eq!(storage.offline_message_count("bob").await.unwrap(), 0);
+    assert!(storage.is_message_acked("bob", msg_id).await.unwrap());
+
+    drop((alice_writer, alice_reader, bob2_writer, bob2_reader));
+    wait_for_zero_connections(&active_connections).await;
+
+    shutdown_tx.send(()).unwrap();
+    server_handle.await.unwrap().unwrap();
 }
