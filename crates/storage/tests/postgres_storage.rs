@@ -49,21 +49,37 @@ async fn postgres_migrations_room_ciphertext_history_and_offline_flush() {
     // Verify arbitrary opaque non-UTF8 ciphertext round-trips untouched via BYTEA.
     let raw_cipher_1 = vec![0xca, 0xfe, 0x00, 0x01, 0xff];
     let raw_cipher_2 = vec![0xde, 0xad, 0xbe, 0xef];
-    storage
-        .store_room_message(NewRoomMessage {
+    let r1 = storage
+        .store_room_message_idempotent(NewRoomMessage {
             sender_username: alice.clone(),
             room_id,
             ciphertext: raw_cipher_1.clone(),
             media_key: None,
+            client_msg_id: Some("pg-room-dedup-1".to_string()),
         })
         .await
         .unwrap();
+    assert!(!r1.deduplicated);
+    let r1_dup = storage
+        .store_room_message_idempotent(NewRoomMessage {
+            sender_username: alice.clone(),
+            room_id,
+            ciphertext: raw_cipher_1.clone(),
+            media_key: None,
+            client_msg_id: Some("pg-room-dedup-1".to_string()),
+        })
+        .await
+        .unwrap();
+    assert!(r1_dup.deduplicated);
+    assert_eq!(r1_dup.message.message_id, r1.message.message_id);
+
     storage
         .store_room_message(NewRoomMessage {
             sender_username: bob.clone(),
             room_id,
             ciphertext: raw_cipher_2.clone(),
             media_key: Some("attachments/room-blob.bin".to_string()),
+            client_msg_id: None,
         })
         .await
         .unwrap();
@@ -77,21 +93,68 @@ async fn postgres_migrations_room_ciphertext_history_and_offline_flush() {
         Some("attachments/room-blob.bin")
     );
 
-    storage
+    let dm_stored = storage
         .store_private_message(NewPrivateMessage {
             sender_username: alice.clone(),
             recipient_username: bob.clone(),
             ciphertext: b"offline-dm-cipher".to_vec(),
             media_key: None,
+            client_msg_id: Some("pg-dm-1".to_string()),
             queue_offline: true,
         })
         .await
         .unwrap();
     assert_eq!(storage.offline_message_count(&bob).await.unwrap(), 1);
+    assert_eq!(storage.list_offline_messages(&bob).await.unwrap().len(), 1);
+    assert_eq!(storage.offline_message_count(&bob).await.unwrap(), 1);
 
+    // Explicitly acknowledge message -> clears offline queue and records idempotent ack.
+    assert!(
+        !storage
+            .is_message_acked(&bob, dm_stored.message_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        storage
+            .ack_message(&bob, dm_stored.message_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !storage
+            .ack_message(&bob, dm_stored.message_id)
+            .await
+            .unwrap()
+    );
+    assert!(
+        storage
+            .is_message_acked(&bob, dm_stored.message_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(storage.offline_message_count(&bob).await.unwrap(), 0);
+    assert!(
+        !storage
+            .enqueue_offline_message(&bob, dm_stored.message_id)
+            .await
+            .unwrap()
+    );
+
+    storage
+        .store_private_message(NewPrivateMessage {
+            sender_username: alice.clone(),
+            recipient_username: bob.clone(),
+            ciphertext: b"offline-dm-flush".to_vec(),
+            media_key: None,
+            client_msg_id: None,
+            queue_offline: true,
+        })
+        .await
+        .unwrap();
     let flushed = storage.flush_offline_messages(&bob).await.unwrap();
     assert_eq!(flushed.len(), 1);
-    assert_eq!(flushed[0].ciphertext, b"offline-dm-cipher");
+    assert_eq!(flushed[0].ciphertext, b"offline-dm-flush");
     assert_eq!(storage.offline_message_count(&bob).await.unwrap(), 0);
 
     // Clean up test rows.

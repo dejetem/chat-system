@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 
 use crate::error::StorageError;
-use crate::models::{NewPrivateMessage, NewRoomMessage, StoredMessage, StoredRoom, StoredUser};
+use crate::models::{
+    NewPrivateMessage, NewRoomMessage, PersistOutcome, StoredMessage, StoredRoom, StoredUser,
+};
 
 /// Durable persistence contract for users, rooms, encrypted message history, and offline queues.
 ///
@@ -36,6 +38,12 @@ pub trait ChatStorage: Send + Sync {
     /// Persists an encrypted room message blob and returns the assigned metadata and ID.
     async fn store_room_message(&self, msg: NewRoomMessage) -> Result<StoredMessage, StorageError>;
 
+    /// Persists an encrypted room message idempotently using optional `(sender_username, client_msg_id)`.
+    async fn store_room_message_idempotent(
+        &self,
+        msg: NewRoomMessage,
+    ) -> Result<PersistOutcome, StorageError>;
+
     /// Fetches up to `limit` of the most recent encrypted messages in `room_id` in ascending order.
     async fn fetch_room_history(
         &self,
@@ -49,6 +57,25 @@ pub trait ChatStorage: Send + Sync {
         msg: NewPrivateMessage,
     ) -> Result<StoredMessage, StorageError>;
 
+    /// Persists an encrypted direct message idempotently using optional `(sender_username, client_msg_id)`.
+    async fn store_private_message_idempotent(
+        &self,
+        msg: NewPrivateMessage,
+    ) -> Result<PersistOutcome, StorageError>;
+
+    /// Enqueues an existing persisted `message_id` for `recipient_username` if not yet acknowledged.
+    async fn enqueue_offline_message(
+        &self,
+        recipient_username: &str,
+        message_id: u64,
+    ) -> Result<bool, StorageError>;
+
+    /// Lists queued offline encrypted messages for `recipient_username` in FIFO order without removing them.
+    async fn list_offline_messages(
+        &self,
+        recipient_username: &str,
+    ) -> Result<Vec<StoredMessage>, StorageError>;
+
     /// Atomically drains and returns all queued offline encrypted messages for `recipient_username` in FIFO order.
     async fn flush_offline_messages(
         &self,
@@ -57,4 +84,20 @@ pub trait ChatStorage: Send + Sync {
 
     /// Returns the number of queued offline messages currently pending for `recipient_username`.
     async fn offline_message_count(&self, recipient_username: &str) -> Result<usize, StorageError>;
+
+    /// Durably records a recipient's delivery acknowledgement for `message_id` and dequeues any offline copy.
+    ///
+    /// Returns `true` when this call recorded the acknowledgement for the first time.
+    async fn ack_message(
+        &self,
+        recipient_username: &str,
+        message_id: u64,
+    ) -> Result<bool, StorageError>;
+
+    /// Returns `true` if `recipient_username` has already acknowledged `message_id`.
+    async fn is_message_acked(
+        &self,
+        recipient_username: &str,
+        message_id: u64,
+    ) -> Result<bool, StorageError>;
 }
