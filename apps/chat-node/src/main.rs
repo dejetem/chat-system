@@ -6,7 +6,7 @@ use auth::JwtAuthenticator;
 use cluster::{ClusterMembership, NodeInfo, RedisClusterMembership};
 use config::Config;
 use pubsub::RedisPubSub;
-use server::Server;
+use server::{Server, load_tls_acceptor};
 use storage::{PgStorage, S3Config, S3MediaStorage};
 
 #[tokio::main]
@@ -88,13 +88,33 @@ async fn main() -> Result<()> {
         "Cluster membership registered"
     );
 
-    let server = Server::new(config.server, node, authenticator)
+    // Validate security configuration bounds and load optional TLS termination credentials
+    config
+        .security
+        .validate()
+        .map_err(|msg| anyhow::anyhow!("invalid security configuration: {msg}"))?;
+    let tls_acceptor =
+        load_tls_acceptor(&config.security.tls).context("failed to initialize TLS acceptor")?;
+    if tls_acceptor.is_some() {
+        tracing::info!(
+            handshake_timeout_secs = config.security.tls.handshake_timeout_secs,
+            "TLS termination enabled for client connections"
+        );
+    } else {
+        tracing::info!("TLS_CERT_PATH/TLS_KEY_PATH not configured; listening on plaintext TCP");
+    }
+
+    let mut server = Server::new(config.server, node, authenticator)
         .with_storage(Arc::new(pg_storage))
         .with_pubsub(Arc::new(redis_pubsub))
         .with_cluster(Arc::new(cluster_membership))
         .with_reliability_config(config.reliability.clone())
+        .with_security_config(config.security.clone())
         .with_room_history_limit(config.database.room_history_limit)
         .with_auth_timeout(Duration::from_secs(config.auth.auth_timeout_secs));
+    if let Some(tls) = tls_acceptor {
+        server = server.with_tls(tls);
+    }
     server.run().await?;
 
     Ok(())
