@@ -14,6 +14,12 @@ pub const MAX_IDENTIFIER_LEN: usize = 128;
 /// Maximum byte length for an S3 media object key.
 pub const MAX_MEDIA_KEY_LEN: usize = 512;
 
+/// Maximum Unicode scalar value length for audit log detail and ban reasons.
+pub const MAX_AUDIT_DETAIL_LEN: usize = 512;
+
+/// Maximum Unicode scalar value length for audit log event type labels.
+pub const MAX_AUDIT_EVENT_TYPE_LEN: usize = 64;
+
 /// Persisted user metadata record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredUser {
@@ -21,6 +27,36 @@ pub struct StoredUser {
     pub username: String,
     pub role: String,
     pub public_key: Option<Vec<u8>>,
+    pub banned: bool,
+    pub ban_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Input parameters for persisting a structured security or administration audit log entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAuditLog {
+    pub event_type: String,
+    pub actor_username: Option<String>,
+    pub actor_role: Option<String>,
+    pub target_username: Option<String>,
+    pub room_id: Option<u64>,
+    pub peer_addr: Option<String>,
+    pub outcome: String,
+    pub detail: Option<String>,
+}
+
+/// Persisted security or administration audit log row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredAuditLog {
+    pub id: i64,
+    pub event_type: String,
+    pub actor_username: Option<String>,
+    pub actor_role: Option<String>,
+    pub target_username: Option<String>,
+    pub room_id: Option<u64>,
+    pub peer_addr: Option<String>,
+    pub outcome: String,
+    pub detail: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -201,6 +237,73 @@ pub fn validate_optional_media_key(
     media_key: Option<&str>,
 ) -> Result<Option<String>, StorageError> {
     media_key.map(validate_media_key).transpose()
+}
+
+/// Validates and trims a security audit `event_type` label (`1..=64` chars, no control chars).
+pub fn validate_audit_event_type(event_type: &str) -> Result<String, StorageError> {
+    if event_type.chars().any(char::is_control) {
+        return Err(StorageError::Validation(
+            "audit event_type cannot contain control characters".to_string(),
+        ));
+    }
+    let trimmed = event_type.trim();
+    if trimmed.is_empty() {
+        return Err(StorageError::Validation(
+            "audit event_type cannot be empty".to_string(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_AUDIT_EVENT_TYPE_LEN {
+        return Err(StorageError::Validation(format!(
+            "audit event_type exceeds {MAX_AUDIT_EVENT_TYPE_LEN} characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validates and normalizes an audit log outcome (`"success"`, `"denied"`, or `"failure"`).
+pub fn validate_audit_outcome(outcome: &str) -> Result<String, StorageError> {
+    let normalized = outcome.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "success" | "denied" | "failure" => Ok(normalized),
+        _ => Err(StorageError::Validation(format!(
+            "unsupported audit outcome '{outcome}'"
+        ))),
+    }
+}
+
+/// Validates an optional bounded text field such as `ban_reason` or audit `detail`.
+///
+/// Blank inputs normalize to `None`; control characters and strings exceeding
+/// [`MAX_AUDIT_DETAIL_LEN`] return a validation error.
+pub fn validate_optional_detail(
+    raw: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, StorageError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if value.chars().any(char::is_control) {
+        return Err(StorageError::Validation(format!(
+            "{field} cannot contain control characters"
+        )));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_AUDIT_DETAIL_LEN {
+        return Err(StorageError::Validation(format!(
+            "{field} exceeds {MAX_AUDIT_DETAIL_LEN} characters"
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+pub(crate) fn validate_optional_peer_addr(
+    raw: Option<&str>,
+) -> Result<Option<String>, StorageError> {
+    raw.map(|value| validate_identifier(value, "peer_addr"))
+        .transpose()
 }
 
 /// Caps room history query limits to [`MAX_HISTORY_LIMIT`].

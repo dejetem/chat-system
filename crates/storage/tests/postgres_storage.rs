@@ -1,5 +1,5 @@
 use config::DatabaseConfig;
-use storage::{ChatStorage, NewPrivateMessage, NewRoomMessage, PgStorage};
+use storage::{ChatStorage, NewAuditLog, NewPrivateMessage, NewRoomMessage, PgStorage};
 use uuid::Uuid;
 
 fn test_database_url() -> Option<String> {
@@ -40,6 +40,42 @@ async fn postgres_migrations_room_ciphertext_history_and_offline_flush() {
     let stored_alice = storage.upsert_user(&alice, "user").await.unwrap();
     let stored_bob = storage.upsert_user(&bob, "moderator").await.unwrap();
     assert_eq!(stored_bob.role, "moderator");
+    assert!(!stored_bob.banned);
+
+    // ensure_user_on_login must preserve existing authoritative DB role and ban state.
+    let preserved_bob = storage.ensure_user_on_login(&bob, "user").await.unwrap();
+    assert_eq!(preserved_bob.role, "moderator");
+
+    // Promote, ban, and unban lifecycle + durable audit logs.
+    let promoted = storage.update_user_role(&alice, "admin").await.unwrap();
+    assert_eq!(promoted.role, "admin");
+    let banned = storage
+        .set_user_banned(&alice, true, Some("abuse check"))
+        .await
+        .unwrap();
+    assert!(banned.banned);
+    assert_eq!(banned.ban_reason.as_deref(), Some("abuse check"));
+    let unbanned = storage.set_user_banned(&alice, false, None).await.unwrap();
+    assert!(!unbanned.banned);
+    assert_eq!(unbanned.ban_reason, None);
+    storage.update_user_role(&alice, "user").await.unwrap();
+
+    let audit = storage
+        .record_audit_log(NewAuditLog {
+            event_type: "pg_security_test".to_string(),
+            actor_username: Some(alice.clone()),
+            actor_role: Some("user".to_string()),
+            target_username: Some(bob.clone()),
+            room_id: Some(room_id),
+            peer_addr: Some("127.0.0.1:42000".to_string()),
+            outcome: "success".to_string(),
+            detail: Some("migration 0003 verified".to_string()),
+        })
+        .await
+        .unwrap();
+    assert!(audit.id > 0);
+    let logs = storage.list_audit_logs(10).await.unwrap();
+    assert!(logs.iter().any(|entry| entry.id == audit.id));
 
     storage
         .ensure_room(room_id, Some("encrypted-test-room"), Some(stored_alice.id))
@@ -167,6 +203,11 @@ async fn postgres_migrations_room_ciphertext_history_and_offline_flush() {
     sqlx::query("DELETE FROM users WHERE username IN ($1, $2)")
         .bind(&alice)
         .bind(&bob)
+        .execute(storage.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM audit_logs WHERE id = $1")
+        .bind(audit.id)
         .execute(storage.pool())
         .await
         .unwrap();

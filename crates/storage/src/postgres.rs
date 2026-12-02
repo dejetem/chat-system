@@ -8,10 +8,12 @@ use sqlx::{FromRow, PgConnection, PgPool};
 
 use crate::error::StorageError;
 use crate::models::{
-    NewPrivateMessage, NewRoomMessage, PersistOutcome, StoredMessage, StoredRoom, StoredUser,
-    clamp_history_limit, default_room_name, to_u64_id, validate_ciphertext, validate_message_id,
-    validate_optional_client_msg_id, validate_optional_media_key, validate_role, validate_room_id,
-    validate_room_name, validate_username,
+    NewAuditLog, NewPrivateMessage, NewRoomMessage, PersistOutcome, StoredAuditLog, StoredMessage,
+    StoredRoom, StoredUser, clamp_history_limit, default_room_name, to_u64_id,
+    validate_audit_event_type, validate_audit_outcome, validate_ciphertext, validate_message_id,
+    validate_optional_client_msg_id, validate_optional_detail, validate_optional_media_key,
+    validate_optional_peer_addr, validate_role, validate_room_id, validate_room_name,
+    validate_username,
 };
 use crate::repository::ChatStorage;
 
@@ -21,6 +23,8 @@ struct UserRow {
     username: String,
     role: String,
     public_key: Option<Vec<u8>>,
+    banned: bool,
+    ban_reason: Option<String>,
     created_at: DateTime<Utc>,
 }
 
@@ -31,8 +35,46 @@ impl From<UserRow> for StoredUser {
             username: row.username,
             role: row.role,
             public_key: row.public_key,
+            banned: row.banned,
+            ban_reason: row.ban_reason,
             created_at: row.created_at,
         }
+    }
+}
+
+#[derive(Debug, FromRow)]
+struct AuditLogRow {
+    id: i64,
+    event_type: String,
+    actor_username: Option<String>,
+    actor_role: Option<String>,
+    target_username: Option<String>,
+    room_id: Option<i64>,
+    peer_addr: Option<String>,
+    outcome: String,
+    detail: Option<String>,
+    created_at: DateTime<Utc>,
+}
+
+impl TryFrom<AuditLogRow> for StoredAuditLog {
+    type Error = StorageError;
+
+    fn try_from(row: AuditLogRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            id: row.id,
+            event_type: row.event_type,
+            actor_username: row.actor_username,
+            actor_role: row.actor_role,
+            target_username: row.target_username,
+            room_id: row
+                .room_id
+                .map(|id| to_u64_id(id, "audit_logs.room_id"))
+                .transpose()?,
+            peer_addr: row.peer_addr,
+            outcome: row.outcome,
+            detail: row.detail,
+            created_at: row.created_at,
+        })
     }
 }
 
@@ -139,7 +181,8 @@ async fn select_user_by_username(
     username: &str,
 ) -> Result<Option<UserRow>, StorageError> {
     let row = sqlx::query_as::<_, UserRow>(
-        "SELECT id, username, role, public_key, created_at FROM users WHERE username = $1",
+        "SELECT id, username, role, public_key, banned, ban_reason, created_at \
+         FROM users WHERE username = $1",
     )
     .bind(username)
     .fetch_optional(&mut *conn)
@@ -272,7 +315,7 @@ impl ChatStorage for PgStorage {
         let row = sqlx::query_as::<_, UserRow>(
             "INSERT INTO users (username, role) VALUES ($1, $2) \
              ON CONFLICT (username) DO UPDATE SET role = EXCLUDED.role \
-             RETURNING id, username, role, public_key, created_at",
+             RETURNING id, username, role, public_key, banned, ban_reason, created_at",
         )
         .bind(&username)
         .bind(&role)
@@ -280,6 +323,151 @@ impl ChatStorage for PgStorage {
         .await?;
 
         Ok(row.into())
+    }
+
+    async fn ensure_user_on_login(
+        &self,
+        username: &str,
+        default_role: &str,
+    ) -> Result<StoredUser, StorageError> {
+        let username = validate_username(username)?;
+        let role = validate_role(default_role)?;
+
+        let mut conn = self.pool.acquire().await?;
+        if let Some(existing) = select_user_by_username(&mut conn, &username).await? {
+            return Ok(existing.into());
+        }
+
+        if let Some(inserted) = sqlx::query_as::<_, UserRow>(
+            "INSERT INTO users (username, role) VALUES ($1, $2) \
+             ON CONFLICT (username) DO NOTHING \
+             RETURNING id, username, role, public_key, banned, ban_reason, created_at",
+        )
+        .bind(&username)
+        .bind(&role)
+        .fetch_optional(&mut *conn)
+        .await?
+        {
+            return Ok(inserted.into());
+        }
+
+        let existing = select_user_by_username(&mut conn, &username)
+            .await?
+            .ok_or_else(|| StorageError::NotFound(format!("user '{username}' not found")))?;
+        Ok(existing.into())
+    }
+
+    async fn update_user_role(
+        &self,
+        username: &str,
+        role: &str,
+    ) -> Result<StoredUser, StorageError> {
+        let username = validate_username(username)?;
+        let role = validate_role(role)?;
+
+        let row = sqlx::query_as::<_, UserRow>(
+            "UPDATE users SET role = $2 WHERE username = $1 \
+             RETURNING id, username, role, public_key, banned, ban_reason, created_at",
+        )
+        .bind(&username)
+        .bind(&role)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StorageError::NotFound(format!("user '{username}' not found")))?;
+
+        Ok(row.into())
+    }
+
+    async fn set_user_banned(
+        &self,
+        username: &str,
+        banned: bool,
+        reason: Option<&str>,
+    ) -> Result<StoredUser, StorageError> {
+        let username = validate_username(username)?;
+        let clean_reason = if banned {
+            validate_optional_detail(reason, "ban_reason")?
+        } else {
+            None
+        };
+
+        let row = sqlx::query_as::<_, UserRow>(
+            "UPDATE users SET banned = $2, ban_reason = $3 WHERE username = $1 \
+             RETURNING id, username, role, public_key, banned, ban_reason, created_at",
+        )
+        .bind(&username)
+        .bind(banned)
+        .bind(&clean_reason)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| StorageError::NotFound(format!("user '{username}' not found")))?;
+
+        Ok(row.into())
+    }
+
+    async fn record_audit_log(&self, entry: NewAuditLog) -> Result<StoredAuditLog, StorageError> {
+        let event_type = validate_audit_event_type(&entry.event_type)?;
+        let actor_username = entry
+            .actor_username
+            .as_deref()
+            .map(validate_username)
+            .transpose()?;
+        let actor_role = entry.actor_role.as_deref().map(validate_role).transpose()?;
+        let target_username = entry
+            .target_username
+            .as_deref()
+            .map(validate_username)
+            .transpose()?;
+        let room_id = entry.room_id.map(validate_room_id).transpose()?;
+        let peer_addr = validate_optional_peer_addr(entry.peer_addr.as_deref())?;
+        let outcome = validate_audit_outcome(&entry.outcome)?;
+        let detail = validate_optional_detail(entry.detail.as_deref(), "audit detail")?;
+
+        let row = sqlx::query_as::<_, AuditLogRow>(
+            "INSERT INTO audit_logs \
+                 (event_type, actor_username, actor_role, target_username, room_id, peer_addr, outcome, detail) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+             RETURNING id, event_type, actor_username, actor_role, target_username, room_id, peer_addr, outcome, detail, created_at",
+        )
+        .bind(&event_type)
+        .bind(&actor_username)
+        .bind(&actor_role)
+        .bind(&target_username)
+        .bind(room_id)
+        .bind(&peer_addr)
+        .bind(&outcome)
+        .bind(&detail)
+        .fetch_one(&self.pool)
+        .await?;
+
+        row.try_into()
+    }
+
+    async fn list_audit_logs(&self, limit: usize) -> Result<Vec<StoredAuditLog>, StorageError> {
+        let capped = clamp_history_limit(limit);
+        if capped == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(capped)
+            .map_err(|_| StorageError::Validation("audit log limit out of range".to_string()))?;
+
+        let rows = sqlx::query_as::<_, AuditLogRow>(
+            "SELECT id, event_type, actor_username, actor_role, target_username, \
+                    room_id, peer_addr, outcome, detail, created_at \
+             FROM ( \
+                 SELECT id, event_type, actor_username, actor_role, target_username, \
+                        room_id, peer_addr, outcome, detail, created_at \
+                 FROM audit_logs \
+                 ORDER BY id DESC \
+                 LIMIT $1 \
+             ) sub \
+             ORDER BY sub.id ASC",
+        )
+        .bind(limit_i64)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(TryInto::try_into).collect()
     }
 
     async fn set_user_public_key(
@@ -296,7 +484,7 @@ impl ChatStorage for PgStorage {
 
         let row = sqlx::query_as::<_, UserRow>(
             "UPDATE users SET public_key = $2 WHERE username = $1 \
-             RETURNING id, username, role, public_key, created_at",
+             RETURNING id, username, role, public_key, banned, ban_reason, created_at",
         )
         .bind(&username)
         .bind(&public_key)
