@@ -5,22 +5,29 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use auth::{Claims, JwtAuthenticator, Role};
 use cluster::{ClusterEvent, ClusterMembership, InMemoryClusterHub, NodeInfo};
-use config::{ReliabilityConfig, ServerConfig};
+use config::{RateLimitConfig, ReliabilityConfig, SecurityConfig, ServerConfig};
 use protocol::{
-    AckPayload, AuthFailedPayload, AuthOkPayload, AuthPayload, Frame, HEADER_SIZE, JoinRoomPayload,
-    LeaveRoomPayload, MAGIC, Message, MessageType, PingPayload, PongPayload, PresenceQueryPayload,
-    PresenceSubscribePayload, PresenceUpdatePayload, PrivateMessagePayload, RoomMessagePayload,
-    TypingIndicatorPayload, TypingTarget, Version,
+    AckPayload, AdminActionPayload, AdminCommand, AuthFailedPayload, AuthOkPayload, AuthPayload,
+    Frame, HEADER_SIZE, JoinRoomPayload, LeaveRoomPayload, MAGIC, Message, MessageType,
+    PingPayload, PongPayload, PresenceQueryPayload, PresenceSubscribePayload,
+    PresenceUpdatePayload, PrivateMessagePayload, RoomMessagePayload, TypingIndicatorPayload,
+    TypingTarget, Version,
 };
 use pubsub::{InMemoryPubSubHub, PubSubBackend};
+use rustls::crypto::ring;
+use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::ServerName;
+use rustls_pki_types::pem::PemObject;
 use server::{
-    ERR_NOT_FOUND, ERR_PROTOCOL_ERROR, ERR_UNAUTHORIZED, FrameReader, FrameWriter, RoomManager,
-    Server, SessionRegistry,
+    ERR_FORBIDDEN, ERR_NOT_FOUND, ERR_PAYLOAD_TOO_LARGE, ERR_PROTOCOL_ERROR, ERR_TOO_MANY_REQUESTS,
+    ERR_UNAUTHORIZED, FrameReader, FrameWriter, RoomManager, Server, SessionRegistry,
+    TlsAcceptorConfig,
 };
 use storage::{ChatStorage, InMemoryStorage};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
+use tokio_rustls::TlsConnector;
 
 struct TestServer {
     addr: SocketAddr,
@@ -115,6 +122,64 @@ async fn spawn_test_server_internal(
     cluster: Option<Arc<dyn ClusterMembership>>,
     reliability: Option<ReliabilityConfig>,
 ) -> TestServer {
+    spawn_test_server_full(
+        node_id,
+        storage,
+        room_history_limit,
+        pubsub,
+        cluster,
+        reliability,
+        None,
+        None,
+    )
+    .await
+}
+
+async fn spawn_test_server_with_security(
+    storage: Arc<dyn ChatStorage>,
+    security: SecurityConfig,
+) -> TestServer {
+    spawn_test_server_full(
+        "test-node",
+        Some(storage),
+        storage::DEFAULT_HISTORY_LIMIT,
+        None,
+        None,
+        None,
+        Some(security),
+        None,
+    )
+    .await
+}
+
+async fn spawn_tls_test_server(
+    storage: Arc<dyn ChatStorage>,
+    tls: TlsAcceptorConfig,
+) -> TestServer {
+    spawn_test_server_full(
+        "tls-node",
+        Some(storage),
+        storage::DEFAULT_HISTORY_LIMIT,
+        None,
+        None,
+        None,
+        None,
+        Some(tls),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_test_server_full(
+    node_id: &str,
+    storage: Option<Arc<dyn ChatStorage>>,
+    room_history_limit: usize,
+    pubsub: Option<Arc<dyn PubSubBackend>>,
+    cluster: Option<Arc<dyn ClusterMembership>>,
+    reliability: Option<ReliabilityConfig>,
+    security: Option<SecurityConfig>,
+    tls: Option<TlsAcceptorConfig>,
+) -> TestServer {
     let config = ServerConfig {
         host: "127.0.0.1".to_string(),
         port: 0,
@@ -138,6 +203,12 @@ async fn spawn_test_server_internal(
     }
     if let Some(reliability) = reliability {
         server = server.with_reliability_config(reliability);
+    }
+    if let Some(security) = security {
+        server = server.with_security_config(security);
+    }
+    if let Some(tls) = tls {
+        server = server.with_tls(tls);
     }
     let listener = server.bind().await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2121,4 +2192,579 @@ async fn tcp_retry_exhaustion_requeues_private_message_offline() {
 
     shutdown_tx.send(()).unwrap();
     server_handle.await.unwrap().unwrap();
+}
+
+const TEST_TLS_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBvTCCAWOgAwIBAgIUO4n2SGvoPQEX+U63CEdKvTof6xIwCgYIKoZIzj0EAwIw\n\
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIwMjIyNDMyM1oXDTM2MTEyOTIy\n\
+NDMyM1owFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D\n\
+AQcDQgAEuH7UZTHf5hAcf09NDwvUFxQQ6sQ+e/7n9/4CLZlBXud9k0GqOJtI1lpV\n\
+5EwGVBPbl/nUacaMyMY3Bgb/qBlff6OBkjCBjzAdBgNVHQ4EFgQU/B+ifVH11zYa\n\
+XWp8UiwmDjaYAzQwHwYDVR0jBBgwFoAU/B+ifVH11zYaXWp8UiwmDjaYAzQwDAYD\n\
+VR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEw\n\
+GgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAoGCCqGSM49BAMCA0gAMEUCIQCz\n\
+9GsCyPJE+UOtEPnyDEhEwCIYqZ5f0YsWU4YNHLZY0QIgEBO1OjqnTwX5ThahpJIJ\n\
+izyFlB/DzKTG/ay4vFsnxsk=\n\
+-----END CERTIFICATE-----\n";
+
+const TEST_TLS_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgOH8y1Vr70WCcJnsT\n\
+Q6RzrtgYe9MQeSn82IN9QkzjJAuhRANCAAS4ftRlMd/mEBx/T00PC9QXFBDqxD57\n\
+/uf3/gItmUFe532TQao4m0jWWlXkTAZUE9uX+dRpxozIxjcGBv+oGV9/\n\
+-----END PRIVATE KEY-----\n";
+
+async fn connect_tls_authenticated_client(
+    addr: SocketAddr,
+    auth: &JwtAuthenticator,
+    username: &str,
+    connector: &TlsConnector,
+) -> (
+    FrameReader<tokio::io::ReadHalf<tokio_rustls::client::TlsStream<TcpStream>>>,
+    FrameWriter<tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>>,
+) {
+    let tcp_stream = TcpStream::connect(addr).await.unwrap();
+    let server_name = ServerName::try_from("localhost").unwrap();
+    let tls_stream = connector.connect(server_name, tcp_stream).await.unwrap();
+    let (read_half, write_half) = tokio::io::split(tls_stream);
+    let mut reader = FrameReader::new(read_half);
+    let mut writer = FrameWriter::new(write_half);
+
+    let token = auth
+        .issue_token(username, Role::User, Duration::from_secs(60))
+        .unwrap();
+    writer
+        .write_frame(&Frame::new(Message::Auth(AuthPayload {
+            username: username.to_string(),
+            token,
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        reader.read_frame().await.unwrap().unwrap().message,
+        Message::AuthOk(AuthOkPayload)
+    );
+    (reader, writer)
+}
+
+#[tokio::test]
+async fn tcp_tls_termination_encrypted_chat_and_plaintext_rejection() {
+    let storage = Arc::new(InMemoryStorage::new());
+    let acceptor = TlsAcceptorConfig::from_pem_slices(
+        TEST_TLS_CERT_PEM.as_bytes(),
+        TEST_TLS_KEY_PEM.as_bytes(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+
+    let mut roots = RootCertStore::empty();
+    for cert in rustls_pki_types::CertificateDer::pem_slice_iter(TEST_TLS_CERT_PEM.as_bytes()) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let client_cfg = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+
+    let TestServer {
+        addr,
+        auth,
+        active_connections,
+        shutdown_tx,
+        server_handle,
+        ..
+    } = spawn_tls_test_server(Arc::clone(&storage) as Arc<dyn ChatStorage>, acceptor).await;
+
+    let (mut alice_r, mut alice_w) =
+        connect_tls_authenticated_client(addr, &auth, "alice", &connector).await;
+    let (mut bob_r, mut bob_w) =
+        connect_tls_authenticated_client(addr, &auth, "bob", &connector).await;
+
+    // Plaintext TCP client sending binary Auth bytes directly fails TLS handshake & gets closed.
+    let raw_tcp = TcpStream::connect(addr).await.unwrap();
+    let (raw_read, raw_write) = raw_tcp.into_split();
+    let mut raw_writer = FrameWriter::new(raw_write);
+    let mut raw_reader = FrameReader::new(raw_read);
+    let bad_token = auth
+        .issue_token("mallory", Role::User, Duration::from_secs(60))
+        .unwrap();
+    let _ = raw_writer
+        .write_frame(&Frame::new(Message::Auth(AuthPayload {
+            username: "mallory".to_string(),
+            token: bad_token,
+        })))
+        .await;
+    assert!(matches!(raw_reader.read_frame().await, Ok(None) | Err(_)));
+
+    // Healthy TLS clients continue exchanging messages smoothly.
+    alice_w
+        .write_frame(&Frame::new(Message::PrivateMessage(
+            PrivateMessagePayload::new("bob", "tls-cipher-secret"),
+        )))
+        .await
+        .unwrap();
+    let msg_id = match alice_r.read_frame().await.unwrap().unwrap().message {
+        Message::Ack(ack) => ack.message_id,
+        other => panic!("expected Ack, got {other:?}"),
+    };
+    assert_eq!(
+        bob_r.read_frame().await.unwrap().unwrap().message,
+        Message::PrivateMessage(
+            PrivateMessagePayload::new("bob", "tls-cipher-secret").with_message_id(msg_id),
+        )
+    );
+    bob_w
+        .write_frame(&Frame::new(Message::Ack(AckPayload { message_id: msg_id })))
+        .await
+        .unwrap();
+    bob_w
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_r.read_frame().await.unwrap().unwrap().message,
+        Message::Pong(PongPayload)
+    );
+
+    let audits = storage.list_audit_logs(20).await.unwrap();
+    assert!(
+        audits
+            .iter()
+            .any(|entry| entry.event_type == "tls_handshake_failed")
+    );
+
+    drop((alice_w, alice_r, bob_w, bob_r));
+    wait_for_zero_connections(&active_connections).await;
+
+    shutdown_tx.send(()).unwrap();
+    server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tcp_rate_limiting_and_payload_size_enforcement() {
+    let storage = Arc::new(InMemoryStorage::new());
+    let security = SecurityConfig {
+        rate_limit: RateLimitConfig {
+            messages_per_sec: 1,
+            burst_size: 4,
+            typing_per_sec: 1,
+            typing_burst_size: 1,
+            auth_attempts_per_min: 10,
+        },
+        max_message_bytes: 32,
+        ..SecurityConfig::default()
+    };
+
+    let TestServer {
+        addr,
+        auth,
+        active_connections,
+        shutdown_tx,
+        server_handle,
+        ..
+    } = spawn_test_server_with_security(Arc::clone(&storage) as Arc<dyn ChatStorage>, security)
+        .await;
+
+    let (mut alice_r, mut alice_w) = connect_authenticated_client(addr, &auth, "alice").await;
+
+    // 4 pings exhaust general burst_size == 4; 5th yields 429 Too Many Requests.
+    for _ in 0..4 {
+        alice_w
+            .write_frame(&Frame::new(Message::Ping(PingPayload)))
+            .await
+            .unwrap();
+        assert_eq!(
+            alice_r.read_frame().await.unwrap().unwrap().message,
+            Message::Pong(PongPayload)
+        );
+    }
+    alice_w
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await
+        .unwrap();
+    match alice_r.read_frame().await.unwrap().unwrap().message {
+        Message::Error(err) => assert_eq!(err.code, ERR_TOO_MANY_REQUESTS),
+        other => panic!("expected 429 rate limit error, got {other:?}"),
+    }
+
+    // Separate client tests max_message_bytes == 32 (returns 413 Payload Too Large).
+    let (mut bob_r, mut bob_w) = connect_authenticated_client(addr, &auth, "bob").await;
+    bob_w
+        .write_frame(&Frame::new(Message::PrivateMessage(
+            PrivateMessagePayload::new("alice", "a".repeat(33)),
+        )))
+        .await
+        .unwrap();
+    match bob_r.read_frame().await.unwrap().unwrap().message {
+        Message::Error(err) => assert_eq!(err.code, ERR_PAYLOAD_TOO_LARGE),
+        other => panic!("expected 413 payload too large error, got {other:?}"),
+    }
+
+    drop((alice_w, alice_r, bob_w, bob_r));
+    wait_for_zero_connections(&active_connections).await;
+
+    shutdown_tx.send(()).unwrap();
+    server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tcp_rbac_db_roles_kick_ban_force_disconnect_and_audit_logs() {
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.upsert_user("admin", "admin").await.unwrap();
+    storage.upsert_user("moduser", "moderator").await.unwrap();
+    storage.upsert_user("alice", "user").await.unwrap();
+
+    let TestServer {
+        addr,
+        auth,
+        room_manager,
+        active_connections,
+        shutdown_tx,
+        server_handle,
+        ..
+    } = spawn_test_server_with_storage(
+        Arc::clone(&storage) as Arc<dyn ChatStorage>,
+        storage::DEFAULT_HISTORY_LIMIT,
+    )
+    .await;
+
+    let (mut admin_r, mut admin_w) = connect_authenticated_client(addr, &auth, "admin").await;
+    let (mut mod_r, mut mod_w) = connect_authenticated_client(addr, &auth, "moduser").await;
+    let (mut alice_r, mut alice_w) = connect_authenticated_client(addr, &auth, "alice").await;
+
+    // Alice joins room 99, then moderator kicks alice.
+    alice_w
+        .write_frame(&Frame::new(Message::JoinRoom(JoinRoomPayload {
+            room_id: 99,
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_r.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(AckPayload { message_id: 99 })
+    );
+    assert_eq!(room_manager.subscriber_count(99), 1);
+
+    mod_w
+        .write_frame(&Frame::new(Message::AdminAction(AdminActionPayload {
+            command: AdminCommand::KickFromRoom {
+                room_id: 99,
+                target_username: "alice".to_string(),
+            },
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        mod_r.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(AckPayload { message_id: 99 })
+    );
+    match alice_r.read_frame().await.unwrap().unwrap().message {
+        Message::Error(err) => assert_eq!(err.code, ERR_FORBIDDEN),
+        other => panic!("expected kick 403 error, got {other:?}"),
+    }
+    assert_eq!(room_manager.subscriber_count(99), 0);
+
+    // Moderator tries to promote self to admin -> 403 denied.
+    mod_w
+        .write_frame(&Frame::new(Message::AdminAction(AdminActionPayload {
+            command: AdminCommand::SetUserRole {
+                target_username: "moduser".to_string(),
+                role: "admin".to_string(),
+            },
+        })))
+        .await
+        .unwrap();
+    match mod_r.read_frame().await.unwrap().unwrap().message {
+        Message::Error(err) => assert_eq!(err.code, ERR_FORBIDDEN),
+        other => panic!("expected 403 forbidden, got {other:?}"),
+    }
+
+    // Admin bans alice -> alice receives Error(403), gets force-disconnected, and reconnect is denied.
+    admin_w
+        .write_frame(&Frame::new(Message::AdminAction(AdminActionPayload {
+            command: AdminCommand::BanUser {
+                target_username: "alice".to_string(),
+                reason: "live tcp ban".to_string(),
+            },
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        admin_r.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(AckPayload { message_id: 0 })
+    );
+    match alice_r.read_frame().await.unwrap().unwrap().message {
+        Message::Error(err) => assert_eq!(err.code, ERR_FORBIDDEN),
+        other => panic!("expected ban disconnect error, got {other:?}"),
+    }
+    assert_eq!(alice_r.read_frame().await.unwrap(), None);
+    drop((alice_w, alice_r));
+
+    let blocked_stream = TcpStream::connect(addr).await.unwrap();
+    let (br, bw) = blocked_stream.into_split();
+    let mut blocked_reader = FrameReader::new(br);
+    let mut blocked_writer = FrameWriter::new(bw);
+    let alice_token = auth
+        .issue_token("alice", Role::User, Duration::from_secs(60))
+        .unwrap();
+    blocked_writer
+        .write_frame(&Frame::new(Message::Auth(AuthPayload {
+            username: "alice".to_string(),
+            token: alice_token,
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked_reader.read_frame().await.unwrap().unwrap().message,
+        Message::AuthFailed(AuthFailedPayload)
+    );
+    assert_eq!(blocked_reader.read_frame().await.unwrap(), None);
+    drop((blocked_writer, blocked_reader));
+
+    // Admin unbans alice -> alice can reconnect cleanly.
+    admin_w
+        .write_frame(&Frame::new(Message::AdminAction(AdminActionPayload {
+            command: AdminCommand::UnbanUser {
+                target_username: "alice".to_string(),
+            },
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        admin_r.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(AckPayload { message_id: 0 })
+    );
+    let (alice2_r, alice2_w) = connect_authenticated_client(addr, &auth, "alice").await;
+
+    let audits = storage.list_audit_logs(50).await.unwrap();
+    assert!(
+        audits.iter().any(|entry| entry.event_type == "auth_failed"
+            && entry.detail.as_deref() == Some("user_banned"))
+    );
+    assert!(
+        audits
+            .iter()
+            .any(|entry| entry.event_type == "admin_set_user_role" && entry.outcome == "denied")
+    );
+    assert!(
+        audits
+            .iter()
+            .any(|entry| entry.event_type == "admin_ban_user" && entry.outcome == "success")
+    );
+
+    drop((admin_w, admin_r, mod_w, mod_r, alice2_w, alice2_r));
+    wait_for_zero_connections(&active_connections).await;
+
+    shutdown_tx.send(()).unwrap();
+    server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tcp_ip_auth_rate_limiting_persists_across_reconnects() {
+    let storage = Arc::new(InMemoryStorage::new());
+    let security = SecurityConfig {
+        rate_limit: RateLimitConfig {
+            auth_attempts_per_min: 2,
+            ..RateLimitConfig::default()
+        },
+        ..SecurityConfig::default()
+    };
+
+    let TestServer {
+        addr,
+        auth,
+        active_connections,
+        shutdown_tx,
+        server_handle,
+        ..
+    } = spawn_test_server_with_security(Arc::clone(&storage) as Arc<dyn ChatStorage>, security)
+        .await;
+
+    // Two failed auth attempts across separate TCP sockets consume the per-IP auth burst (2).
+    for attempt in 1..=2 {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (r, w) = stream.into_split();
+        let mut reader = FrameReader::new(r);
+        let mut writer = FrameWriter::new(w);
+        writer
+            .write_frame(&Frame::new(Message::Auth(AuthPayload {
+                username: format!("attacker_{attempt}"),
+                token: "invalid.jwt.token".to_string(),
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.read_frame().await.unwrap().unwrap().message,
+            Message::AuthFailed(AuthFailedPayload)
+        );
+        assert_eq!(reader.read_frame().await.unwrap(), None);
+    }
+
+    // 3rd attempt on a fresh TCP reconnect from 127.0.0.1 is rejected with 429 Too Many Requests.
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let (r, w) = stream.into_split();
+    let mut reader = FrameReader::new(r);
+    let mut writer = FrameWriter::new(w);
+    let token = auth
+        .issue_token("alice", Role::User, Duration::from_secs(60))
+        .unwrap();
+    writer
+        .write_frame(&Frame::new(Message::Auth(AuthPayload {
+            username: "alice".to_string(),
+            token,
+        })))
+        .await
+        .unwrap();
+    match reader.read_frame().await.unwrap().unwrap().message {
+        Message::Error(err) => assert_eq!(err.code, ERR_TOO_MANY_REQUESTS),
+        other => panic!("expected 429 too many auth attempts error, got {other:?}"),
+    }
+    assert_eq!(reader.read_frame().await.unwrap(), None);
+
+    wait_for_zero_connections(&active_connections).await;
+    shutdown_tx.send(()).unwrap();
+    server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tcp_cross_node_kick_and_ban_enforce_across_nodes() {
+    let storage = Arc::new(InMemoryStorage::new());
+    storage.upsert_user("admin", "admin").await.unwrap();
+    storage.upsert_user("bob", "user").await.unwrap();
+
+    let hub = InMemoryPubSubHub::default();
+    let pubsub_a = Arc::new(hub.node("node-a"));
+    let pubsub_b = Arc::new(hub.node("node-b"));
+
+    let node_a = spawn_cluster_node(
+        "node-a",
+        storage.clone() as Arc<dyn ChatStorage>,
+        pubsub_a.clone() as Arc<dyn PubSubBackend>,
+    )
+    .await;
+    let node_b = spawn_cluster_node(
+        "node-b",
+        storage.clone() as Arc<dyn ChatStorage>,
+        pubsub_b.clone() as Arc<dyn PubSubBackend>,
+    )
+    .await;
+
+    let (mut admin_r, mut admin_w) =
+        connect_authenticated_client(node_a.addr, &node_a.auth, "admin").await;
+    let (mut bob_r, mut bob_w) =
+        connect_authenticated_client(node_b.addr, &node_b.auth, "bob").await;
+
+    // Both join room 77 on different nodes.
+    admin_w
+        .write_frame(&Frame::new(Message::JoinRoom(JoinRoomPayload {
+            room_id: 77,
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        admin_r.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(AckPayload { message_id: 77 })
+    );
+    bob_w
+        .write_frame(&Frame::new(Message::JoinRoom(JoinRoomPayload {
+            room_id: 77,
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_r.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(AckPayload { message_id: 77 })
+    );
+
+    // Admin on node-a kicks Bob on node-b from room 77.
+    admin_w
+        .write_frame(&Frame::new(Message::AdminAction(AdminActionPayload {
+            command: AdminCommand::KickFromRoom {
+                room_id: 77,
+                target_username: "bob".to_string(),
+            },
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        admin_r.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(AckPayload { message_id: 77 })
+    );
+    match bob_r.read_frame().await.unwrap().unwrap().message {
+        Message::Error(err) => {
+            assert_eq!(err.code, ERR_FORBIDDEN);
+            assert!(err.message.contains("kicked from room 77 by admin"));
+        }
+        other => panic!("expected cross-node kick 403 error, got {other:?}"),
+    }
+
+    // Bob is no longer subscribed to room 77 on node-b.
+    bob_w
+        .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+            77,
+            "am i still in?",
+        ))))
+        .await
+        .unwrap();
+    match bob_r.read_frame().await.unwrap().unwrap().message {
+        Message::Error(err) => assert_eq!(err.code, ERR_FORBIDDEN),
+        other => panic!("expected 403 not subscribed after kick, got {other:?}"),
+    }
+
+    // Admin on node-a bans Bob -> Bob on node-b is force-disconnected immediately across nodes.
+    admin_w
+        .write_frame(&Frame::new(Message::AdminAction(AdminActionPayload {
+            command: AdminCommand::BanUser {
+                target_username: "bob".to_string(),
+                reason: "cross-node abuse".to_string(),
+            },
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        admin_r.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(AckPayload { message_id: 0 })
+    );
+    match bob_r.read_frame().await.unwrap().unwrap().message {
+        Message::Error(err) => {
+            assert_eq!(err.code, ERR_FORBIDDEN);
+            assert!(err.message.contains("account banned: cross-node abuse"));
+        }
+        other => panic!("expected cross-node ban 403 error, got {other:?}"),
+    }
+    assert_eq!(bob_r.read_frame().await.unwrap(), None);
+    drop((bob_w, bob_r));
+
+    // Reconnecting to node-b with a valid JWT is rejected because DB banned=true.
+    let blocked_stream = TcpStream::connect(node_b.addr).await.unwrap();
+    let (br, bw) = blocked_stream.into_split();
+    let mut blocked_r = FrameReader::new(br);
+    let mut blocked_w = FrameWriter::new(bw);
+    let bob_token = node_b
+        .auth
+        .issue_token("bob", Role::User, Duration::from_secs(60))
+        .unwrap();
+    blocked_w
+        .write_frame(&Frame::new(Message::Auth(AuthPayload {
+            username: "bob".to_string(),
+            token: bob_token,
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        blocked_r.read_frame().await.unwrap().unwrap().message,
+        Message::AuthFailed(AuthFailedPayload)
+    );
+    assert_eq!(blocked_r.read_frame().await.unwrap(), None);
+    drop((blocked_w, blocked_r));
+
+    drop((admin_w, admin_r));
+    wait_for_zero_connections(&node_a.active_connections).await;
+    wait_for_zero_connections(&node_b.active_connections).await;
+
+    node_a.shutdown_tx.send(()).unwrap();
+    node_b.shutdown_tx.send(()).unwrap();
+    node_a.server_handle.await.unwrap().unwrap();
+    node_b.server_handle.await.unwrap().unwrap();
 }
