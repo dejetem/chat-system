@@ -3,33 +3,37 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use auth::{AuthenticatedUser, Authenticator};
-use config::ReliabilityConfig;
+use auth::{AuthenticatedUser, Authenticator, Role};
+use config::{ReliabilityConfig, SecurityConfig};
 use protocol::{
-    AckPayload, AuthFailedPayload, AuthOkPayload, ErrorPayload, Frame, Message, PongPayload,
-    PresenceUpdatePayload, PrivateMessagePayload, ProtocolError, RoomMessagePayload,
+    AckPayload, AdminCommand, AuthFailedPayload, AuthOkPayload, ErrorPayload, Frame, Message,
+    PongPayload, PresenceUpdatePayload, PrivateMessagePayload, ProtocolError, RoomMessagePayload,
     TypingIndicatorPayload, TypingTarget,
 };
 use pubsub::{PubSubBackend, PubSubEnvelope, PubSubError};
 use storage::{
-    ChatStorage, DEFAULT_HISTORY_LIMIT, MediaRef, NewPrivateMessage, NewRoomMessage, StorageError,
-    validate_optional_client_msg_id as validate_client_msg_id_storage,
+    ChatStorage, DEFAULT_HISTORY_LIMIT, MAX_IDENTIFIER_LEN, MediaRef, NewPrivateMessage,
+    NewRoomMessage, StorageError,
+    validate_optional_client_msg_id as validate_client_msg_id_storage, validate_optional_detail,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc::error::{SendError, TrySendError};
 use tokio::sync::{mpsc, watch};
 
+use crate::audit::{AuditEvent, AuditLogger, AuditOutcome};
 use crate::error::{
     ConnectionError, ERR_BAD_REQUEST, ERR_FORBIDDEN, ERR_INTERNAL_ERROR, ERR_NOT_FOUND,
-    ERR_PROTOCOL_ERROR, ERR_UNAUTHORIZED,
+    ERR_PAYLOAD_TOO_LARGE, ERR_PROTOCOL_ERROR, ERR_TOO_MANY_REQUESTS, ERR_UNAUTHORIZED,
 };
 use crate::framed::{FrameReader, FrameWriter};
 use crate::presence::PresenceManager;
+use crate::rate_limit::{ConnectionRateLimiter, IpRateLimiter};
 use crate::reliability::{DeliveryKind, DeliveryTracker, IdempotencyStore};
 use crate::room::RoomManager;
 use crate::session::{DirectDelivery, SessionRegistry};
 
 const OUTBOUND_CHANNEL_CAPACITY: usize = 256;
+const RATE_LIMIT_AUDIT_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// Default deadline for a newly accepted connection to complete authentication.
 pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -79,6 +83,7 @@ pub struct ConnectionHandle {
     id: ConnectionId,
     peer_addr: SocketAddr,
     outbound_tx: mpsc::Sender<Frame>,
+    disconnect_tx: watch::Sender<Option<String>>,
 }
 
 impl ConnectionHandle {
@@ -89,10 +94,12 @@ impl ConnectionHandle {
         capacity: usize,
     ) -> (Self, mpsc::Receiver<Frame>) {
         let (outbound_tx, outbound_rx) = mpsc::channel(capacity);
+        let (disconnect_tx, _disconnect_rx) = watch::channel(None);
         let handle = Self {
             id,
             peer_addr,
             outbound_tx,
+            disconnect_tx,
         };
         (handle, outbound_rx)
     }
@@ -105,6 +112,11 @@ impl ConnectionHandle {
     /// Returns the remote socket address of the peer.
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer_addr
+    }
+
+    /// Signals the owning connection task to emit an error frame and close immediately.
+    pub fn force_disconnect(&self, reason: impl Into<String>) {
+        let _ = self.disconnect_tx.send(Some(reason.into()));
     }
 
     /// Attempts to enqueue `frame` without waiting for queue capacity.
@@ -131,6 +143,7 @@ pub struct Connection<R, W> {
     reader: FrameReader<R>,
     writer: FrameWriter<W>,
     outbound_rx: mpsc::Receiver<Frame>,
+    disconnect_rx: watch::Receiver<Option<String>>,
     // Retained internally so `outbound_rx.recv()` suspends even before external registries clone a handle.
     handle: ConnectionHandle,
     authenticator: Arc<dyn Authenticator>,
@@ -139,6 +152,11 @@ pub struct Connection<R, W> {
     presence_manager: PresenceManager,
     delivery_tracker: DeliveryTracker,
     idempotency_store: IdempotencyStore,
+    security_config: SecurityConfig,
+    rate_limiter: ConnectionRateLimiter,
+    ip_rate_limiter: Option<IpRateLimiter>,
+    last_rate_limit_audit: Option<tokio::time::Instant>,
+    audit_logger: AuditLogger,
     storage: Option<Arc<dyn ChatStorage>>,
     pubsub: Option<Arc<dyn PubSubBackend>>,
     room_history_limit: usize,
@@ -169,19 +187,25 @@ where
         session_registry: SessionRegistry,
     ) -> Self {
         let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        let (disconnect_tx, disconnect_rx) = watch::channel(None);
         let handle = ConnectionHandle {
             id,
             peer_addr,
             outbound_tx,
+            disconnect_tx,
         };
+        let security_config = SecurityConfig::default();
+        let rate_limiter =
+            ConnectionRateLimiter::new(&security_config.rate_limit, tokio::time::Instant::now());
 
         Self {
             id,
             peer_addr,
             state: ConnectionState::Unauthenticated,
-            reader: FrameReader::new(reader),
+            reader: FrameReader::with_max_frame_size(reader, security_config.max_frame_bytes),
             writer: FrameWriter::new(writer),
             outbound_rx,
+            disconnect_rx,
             handle,
             authenticator,
             room_manager,
@@ -189,6 +213,11 @@ where
             presence_manager: PresenceManager::new(),
             delivery_tracker: DeliveryTracker::default(),
             idempotency_store: IdempotencyStore::default(),
+            security_config,
+            rate_limiter,
+            ip_rate_limiter: None,
+            last_rate_limit_audit: None,
+            audit_logger: AuditLogger::new(None),
             storage: None,
             pubsub: None,
             room_history_limit: DEFAULT_HISTORY_LIMIT,
@@ -214,6 +243,21 @@ where
         self
     }
 
+    /// Configures per-connection security bounds and rate limits.
+    pub fn with_security_config(mut self, config: SecurityConfig) -> Self {
+        self.reader.set_max_frame_size(config.max_frame_bytes);
+        self.rate_limiter =
+            ConnectionRateLimiter::new(&config.rate_limit, tokio::time::Instant::now());
+        self.security_config = config;
+        self
+    }
+
+    /// Attaches a shared node-level IP rate limiter for cross-connection authentication throttling.
+    pub fn with_ip_rate_limiter(mut self, ip_rate_limiter: IpRateLimiter) -> Self {
+        self.ip_rate_limiter = Some(ip_rate_limiter);
+        self
+    }
+
     /// Attaches a shared [`IdempotencyStore`] used when persistent storage is not configured.
     pub fn with_idempotency_store(mut self, idempotency_store: IdempotencyStore) -> Self {
         self.idempotency_store = idempotency_store;
@@ -222,6 +266,7 @@ where
 
     /// Attaches a persistent [`ChatStorage`] backend to this connection.
     pub fn with_storage(mut self, storage: Arc<dyn ChatStorage>) -> Self {
+        self.audit_logger = AuditLogger::new(Some(Arc::clone(&storage)));
         self.storage = Some(storage);
         self
     }
@@ -365,6 +410,24 @@ where
                         Err(_) => break,
                     }
                 }
+                changed = self.disconnect_rx.changed() => {
+                    let reason = if changed.is_ok() {
+                        self.disconnect_rx.borrow().clone()
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        tracing::warn!(
+                            connection_id = %self.id,
+                            peer = %self.peer_addr,
+                            username = ?self.state.username(),
+                            %reason,
+                            "forcing connection disconnect"
+                        );
+                        let _ = self.send_error(ERR_FORBIDDEN, reason).await;
+                        break;
+                    }
+                }
                 _ = tokio::time::sleep_until(auth_deadline), if !self.state.is_authenticated() => {
                     tracing::warn!(
                         connection_id = %self.id,
@@ -372,6 +435,13 @@ where
                         timeout_ms = self.auth_timeout.as_millis(),
                         "closing unauthenticated connection after auth timeout"
                     );
+                    self.audit_logger
+                        .log(
+                            AuditEvent::new("auth_failed", AuditOutcome::Failure)
+                                .with_peer_addr(self.peer_addr.to_string())
+                                .with_detail("auth_timeout"),
+                        )
+                        .await;
                     let _ = self.send_message(Message::AuthFailed(AuthFailedPayload)).await;
                     break;
                 }
@@ -403,7 +473,25 @@ where
                                 error = %proto_err,
                                 "protocol error on connection"
                             );
-                            if !matches!(proto_err, ProtocolError::UnexpectedEof) {
+                            if matches!(proto_err, ProtocolError::FrameTooLarge) {
+                                let mut event =
+                                    AuditEvent::new("frame_too_large", AuditOutcome::Denied)
+                                        .with_peer_addr(self.peer_addr.to_string())
+                                        .with_detail(format!(
+                                            "frame exceeds max_frame_bytes={}",
+                                            self.security_config.max_frame_bytes
+                                        ));
+                                if let Some(user) = self.state.user() {
+                                    event =
+                                        event.with_actor(&user.username, user.role.to_string());
+                                }
+                                self.audit_logger.log(event).await;
+                                let err_frame = Frame::new(Message::Error(ErrorPayload {
+                                    code: ERR_PAYLOAD_TOO_LARGE,
+                                    message: proto_err.to_string(),
+                                }));
+                                let _ = self.writer.write_frame(&err_frame).await;
+                            } else if !matches!(proto_err, ProtocolError::UnexpectedEof) {
                                 let err_frame = Frame::new(Message::Error(ErrorPayload {
                                     code: ERR_PROTOCOL_ERROR,
                                     message: proto_err.to_string(),
@@ -516,7 +604,106 @@ where
                 .await?;
             return Ok(None);
         }
+        if trimmed.chars().count() > MAX_IDENTIFIER_LEN {
+            self.send_error(
+                ERR_BAD_REQUEST,
+                format!("{field} exceeds {MAX_IDENTIFIER_LEN} characters"),
+            )
+            .await?;
+            return Ok(None);
+        }
         Ok(Some(trimmed.to_string()))
+    }
+
+    fn should_audit_rate_limit(&mut self, now: tokio::time::Instant) -> bool {
+        match self.last_rate_limit_audit {
+            Some(prev) if now.saturating_duration_since(prev) < RATE_LIMIT_AUDIT_COOLDOWN => false,
+            _ => {
+                self.last_rate_limit_audit = Some(now);
+                true
+            }
+        }
+    }
+
+    async fn enforce_rate_limit(&mut self, msg: &Message) -> Result<bool, ConnectionError> {
+        let now = tokio::time::Instant::now();
+        match msg {
+            Message::Ack(_) | Message::Pong(_) => Ok(true),
+            Message::Auth(_) => {
+                let allowed = if let Some(ip_limiter) = &self.ip_rate_limiter {
+                    ip_limiter.allow_auth(self.peer_addr.ip(), now)
+                } else {
+                    self.rate_limiter.allow_auth(now)
+                };
+                if allowed {
+                    Ok(true)
+                } else {
+                    if self.should_audit_rate_limit(now) {
+                        self.audit_logger
+                            .log(
+                                AuditEvent::new("rate_limit_exceeded", AuditOutcome::Denied)
+                                    .with_peer_addr(self.peer_addr.to_string())
+                                    .with_detail("auth rate limit exceeded"),
+                            )
+                            .await;
+                    }
+                    self.send_error(ERR_TOO_MANY_REQUESTS, "too many authentication attempts")
+                        .await?;
+                    Ok(false)
+                }
+            }
+            Message::TypingIndicator(_) => {
+                if self.rate_limiter.allow_typing(now) {
+                    Ok(true)
+                } else {
+                    if self.should_audit_rate_limit(now) {
+                        let mut event =
+                            AuditEvent::new("rate_limit_exceeded", AuditOutcome::Denied)
+                                .with_peer_addr(self.peer_addr.to_string())
+                                .with_detail("typing rate limit exceeded");
+                        if let Some(user) = self.state.user() {
+                            event = event.with_actor(&user.username, user.role.to_string());
+                        }
+                        self.audit_logger.log(event).await;
+                    }
+                    self.send_error(ERR_TOO_MANY_REQUESTS, "typing rate limit exceeded")
+                        .await?;
+                    Ok(false)
+                }
+            }
+            _ => {
+                if self.rate_limiter.allow_general(now) {
+                    Ok(true)
+                } else {
+                    if self.should_audit_rate_limit(now) {
+                        let mut event =
+                            AuditEvent::new("rate_limit_exceeded", AuditOutcome::Denied)
+                                .with_peer_addr(self.peer_addr.to_string())
+                                .with_detail("message rate limit exceeded");
+                        if let Some(user) = self.state.user() {
+                            event = event.with_actor(&user.username, user.role.to_string());
+                        }
+                        self.audit_logger.log(event).await;
+                    }
+                    self.send_error(ERR_TOO_MANY_REQUESTS, "rate limit exceeded")
+                        .await?;
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    async fn resolve_actor_authority(&self) -> Result<Option<(Role, bool)>, StorageError> {
+        let Some(session_user) = self.state.user() else {
+            return Ok(None);
+        };
+        if let Some(storage) = &self.storage
+            && let Some(stored) = storage.get_user_by_username(&session_user.username).await?
+        {
+            let role = Role::parse(&stored.role).unwrap_or(session_user.role);
+            return Ok(Some((role, stored.banned)));
+        }
+        Ok(Some((session_user.role, false)))
     }
 
     async fn resolve_presence_update(
@@ -647,6 +834,10 @@ where
     }
 
     async fn handle_frame(&mut self, frame: Frame) -> Result<bool, ConnectionError> {
+        if !self.enforce_rate_limit(&frame.message).await? {
+            return Ok(self.state.is_authenticated() || !matches!(frame.message, Message::Auth(_)));
+        }
+
         match frame.message {
             Message::Ping(_) => {
                 self.send_message(Message::Pong(PongPayload)).await?;
@@ -663,18 +854,66 @@ where
                     return Ok(true);
                 }
 
+                let username_trimmed = payload.username.trim();
+                let invalid_username = payload.username.chars().any(char::is_control)
+                    || username_trimmed.is_empty()
+                    || username_trimmed.chars().count() > MAX_IDENTIFIER_LEN;
+                let invalid_token = payload.token.trim().is_empty()
+                    || payload.token.len() > 8192
+                    || payload.token.contains('\0');
+                if invalid_username || invalid_token {
+                    self.audit_logger
+                        .log(
+                            AuditEvent::new("auth_failed", AuditOutcome::Failure)
+                                .with_peer_addr(self.peer_addr.to_string())
+                                .with_detail("invalid_auth_input"),
+                        )
+                        .await;
+                    self.send_message(Message::AuthFailed(AuthFailedPayload))
+                        .await?;
+                    return Ok(false);
+                }
+
                 match self
                     .authenticator
-                    .authenticate(&payload.username, &payload.token)
+                    .authenticate(username_trimmed, &payload.token)
                 {
-                    Ok(user) => {
-                        if let Some(storage) = self.storage.clone()
-                            && let Err(err) = storage
-                                .upsert_user(&user.username, &user.role.to_string())
+                    Ok(mut user) => {
+                        if let Some(storage) = self.storage.clone() {
+                            match storage
+                                .ensure_user_on_login(&user.username, &user.role.to_string())
                                 .await
-                        {
-                            self.send_storage_error("upsert_user", err).await?;
-                            return Ok(true);
+                            {
+                                Ok(stored) => {
+                                    if stored.banned {
+                                        tracing::warn!(
+                                            connection_id = %self.id,
+                                            peer = %self.peer_addr,
+                                            username = %user.username,
+                                            "rejected banned user login attempt"
+                                        );
+                                        self.audit_logger
+                                            .log(
+                                                AuditEvent::new(
+                                                    "auth_failed",
+                                                    AuditOutcome::Denied,
+                                                )
+                                                .with_actor(&user.username, stored.role.clone())
+                                                .with_peer_addr(self.peer_addr.to_string())
+                                                .with_detail("user_banned"),
+                                            )
+                                            .await;
+                                        self.send_message(Message::AuthFailed(AuthFailedPayload))
+                                            .await?;
+                                        return Ok(false);
+                                    }
+                                    user.role = Role::parse(&stored.role).unwrap_or(user.role);
+                                }
+                                Err(err) => {
+                                    self.send_storage_error("ensure_user_on_login", err).await?;
+                                    return Ok(true);
+                                }
+                            }
                         }
 
                         let reg = self
@@ -697,6 +936,13 @@ where
                             active_sessions = reg.active_sessions,
                             "client authenticated"
                         );
+                        self.audit_logger
+                            .log(
+                                AuditEvent::new("auth_success", AuditOutcome::Success)
+                                    .with_actor(&username, user.role.to_string())
+                                    .with_peer_addr(self.peer_addr.to_string()),
+                            )
+                            .await;
                         self.state = ConnectionState::Authenticated(user);
                         self.send_message(Message::AuthOk(AuthOkPayload)).await?;
 
@@ -742,10 +988,18 @@ where
                         tracing::warn!(
                             connection_id = %self.id,
                             peer = %self.peer_addr,
-                            username = %payload.username,
+                            username = %username_trimmed,
                             error = %err,
                             "authentication failed"
                         );
+                        self.audit_logger
+                            .log(
+                                AuditEvent::new("auth_failed", AuditOutcome::Failure)
+                                    .with_actor_username(username_trimmed)
+                                    .with_peer_addr(self.peer_addr.to_string())
+                                    .with_detail(err.to_string()),
+                            )
+                            .await;
                         self.send_message(Message::AuthFailed(AuthFailedPayload))
                             .await?;
                         Ok(false)
@@ -755,6 +1009,15 @@ where
             Message::JoinRoom(payload) => {
                 if !self.state.is_authenticated() {
                     self.send_error(ERR_UNAUTHORIZED, "authentication required")
+                        .await?;
+                    return Ok(true);
+                }
+
+                if !self.room_manager.is_subscribed(payload.room_id, self.id)
+                    && self.room_manager.connection_room_count(self.id)
+                        >= self.security_config.max_rooms_per_conn
+                {
+                    self.send_error(ERR_BAD_REQUEST, "maximum room subscriptions reached")
                         .await?;
                     return Ok(true);
                 }
@@ -863,6 +1126,18 @@ where
                     return Ok(true);
                 }
 
+                if payload.message.len() > self.security_config.max_message_bytes {
+                    self.send_error(
+                        ERR_PAYLOAD_TOO_LARGE,
+                        format!(
+                            "room message exceeds {} bytes",
+                            self.security_config.max_message_bytes
+                        ),
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+
                 if !self.room_manager.is_subscribed(payload.room_id, self.id) {
                     self.send_error(
                         ERR_FORBIDDEN,
@@ -968,6 +1243,18 @@ where
                 if payload.message.is_empty() {
                     self.send_error(ERR_BAD_REQUEST, "private message cannot be empty")
                         .await?;
+                    return Ok(true);
+                }
+
+                if payload.message.len() > self.security_config.max_message_bytes {
+                    self.send_error(
+                        ERR_PAYLOAD_TOO_LARGE,
+                        format!(
+                            "private message exceeds {} bytes",
+                            self.security_config.max_message_bytes
+                        ),
+                    )
+                    .await?;
                     return Ok(true);
                 }
 
@@ -1185,6 +1472,19 @@ where
                 };
 
                 if payload.subscribe {
+                    let already_watching = self
+                        .presence_manager
+                        .connection_targets(self.id)
+                        .contains(&target);
+                    if !already_watching
+                        && self.presence_manager.connection_target_count(self.id)
+                            >= self.security_config.max_presence_watches_per_conn
+                    {
+                        self.send_error(ERR_BAD_REQUEST, "maximum presence subscriptions reached")
+                            .await?;
+                        return Ok(true);
+                    }
+
                     let newly_watched = self.presence_manager.subscribe(&target, self.handle());
                     if newly_watched
                         && let Some(pubsub) = self.pubsub.clone()
@@ -1364,6 +1664,7 @@ where
                 }
                 Ok(true)
             }
+            Message::AdminAction(payload) => self.handle_admin_action(payload.command).await,
             Message::AuthOk(_)
             | Message::AuthFailed(_)
             | Message::Error(_)
@@ -1371,6 +1672,435 @@ where
                 self.send_error(ERR_BAD_REQUEST, "unexpected client message type")
                     .await?;
                 Ok(true)
+            }
+        }
+    }
+
+    async fn handle_admin_action(
+        &mut self,
+        command: AdminCommand,
+    ) -> Result<bool, ConnectionError> {
+        let Some((actor_role, actor_banned)) = (match self.resolve_actor_authority().await {
+            Ok(info) => info,
+            Err(err) => {
+                self.send_storage_error("resolve_actor_authority", err)
+                    .await?;
+                return Ok(true);
+            }
+        }) else {
+            self.send_error(ERR_UNAUTHORIZED, "authentication required")
+                .await?;
+            return Ok(true);
+        };
+
+        let actor_username = self.state.username().unwrap_or_default().to_string();
+        if actor_banned {
+            self.audit_logger
+                .log(
+                    AuditEvent::new("admin_action", AuditOutcome::Denied)
+                        .with_actor(&actor_username, actor_role.to_string())
+                        .with_peer_addr(self.peer_addr.to_string())
+                        .with_detail("actor_banned"),
+                )
+                .await;
+            self.send_error(ERR_FORBIDDEN, "account banned").await?;
+            return Ok(false);
+        }
+
+        match command {
+            AdminCommand::KickFromRoom {
+                room_id,
+                target_username,
+            } => {
+                let Some(target) = self
+                    .validate_username_input(&target_username, "target username")
+                    .await?
+                else {
+                    return Ok(true);
+                };
+
+                if !actor_role.can_moderate() {
+                    self.audit_logger
+                        .log(
+                            AuditEvent::new("admin_kick_from_room", AuditOutcome::Denied)
+                                .with_actor(&actor_username, actor_role.to_string())
+                                .with_target(&target)
+                                .with_room_id(room_id)
+                                .with_peer_addr(self.peer_addr.to_string())
+                                .with_detail("moderator or admin role required"),
+                        )
+                        .await;
+                    self.send_error(ERR_FORBIDDEN, "moderator or admin role required")
+                        .await?;
+                    return Ok(true);
+                }
+
+                if target == actor_username {
+                    self.send_error(ERR_BAD_REQUEST, "cannot kick yourself from a room")
+                        .await?;
+                    return Ok(true);
+                }
+
+                if let Some(storage) = &self.storage {
+                    match storage.get_user_by_username(&target).await {
+                        Ok(Some(stored)) => {
+                            let target_role = Role::parse(&stored.role).unwrap_or(Role::User);
+                            if !actor_role.outranks(target_role) {
+                                self.audit_logger
+                                    .log(
+                                        AuditEvent::new(
+                                            "admin_kick_from_room",
+                                            AuditOutcome::Denied,
+                                        )
+                                        .with_actor(&actor_username, actor_role.to_string())
+                                        .with_target(&target)
+                                        .with_room_id(room_id)
+                                        .with_peer_addr(self.peer_addr.to_string())
+                                        .with_detail("insufficient role hierarchy"),
+                                    )
+                                    .await;
+                                self.send_error(
+                                    ERR_FORBIDDEN,
+                                    "cannot kick user of equal or higher role",
+                                )
+                                .await?;
+                                return Ok(true);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            self.send_storage_error("get_user_by_username", err).await?;
+                            return Ok(true);
+                        }
+                    }
+                }
+
+                let handles = self.session_registry.handles_for_user(&target);
+                let mut kicked_count = 0usize;
+                for handle in handles {
+                    if self.room_manager.leave_room(room_id, handle.id()) {
+                        kicked_count += 1;
+                        if let Some(pubsub) = &self.pubsub {
+                            let _ = pubsub.unsubscribe_room(room_id).await;
+                        }
+                        let _ = handle.try_send(Frame::new(Message::Error(ErrorPayload {
+                            code: ERR_FORBIDDEN,
+                            message: format!("kicked from room {room_id} by {actor_username}"),
+                        })));
+                    }
+                }
+                self.dispatch_cross_node_admin_control(
+                    &actor_username,
+                    &target,
+                    Some(room_id),
+                    None,
+                )
+                .await;
+
+                self.audit_logger
+                    .log(
+                        AuditEvent::new("admin_kick_from_room", AuditOutcome::Success)
+                            .with_actor(&actor_username, actor_role.to_string())
+                            .with_target(&target)
+                            .with_room_id(room_id)
+                            .with_peer_addr(self.peer_addr.to_string())
+                            .with_detail(format!("kicked_sessions={kicked_count}")),
+                    )
+                    .await;
+                self.send_message(Message::Ack(AckPayload {
+                    message_id: room_id,
+                }))
+                .await?;
+                Ok(true)
+            }
+            AdminCommand::SetUserRole {
+                target_username,
+                role,
+            } => {
+                let Some(target) = self
+                    .validate_username_input(&target_username, "target username")
+                    .await?
+                else {
+                    return Ok(true);
+                };
+
+                if !actor_role.is_admin() {
+                    self.audit_logger
+                        .log(
+                            AuditEvent::new("admin_set_user_role", AuditOutcome::Denied)
+                                .with_actor(&actor_username, actor_role.to_string())
+                                .with_target(&target)
+                                .with_peer_addr(self.peer_addr.to_string())
+                                .with_detail("admin role required"),
+                        )
+                        .await;
+                    self.send_error(ERR_FORBIDDEN, "admin role required")
+                        .await?;
+                    return Ok(true);
+                }
+
+                let Some(parsed_role) = Role::parse(&role) else {
+                    self.send_error(ERR_BAD_REQUEST, format!("invalid role '{role}'"))
+                        .await?;
+                    return Ok(true);
+                };
+
+                if target == actor_username && parsed_role != Role::Admin {
+                    self.send_error(ERR_BAD_REQUEST, "admin cannot demote self")
+                        .await?;
+                    return Ok(true);
+                }
+
+                let Some(storage) = self.storage.clone() else {
+                    self.send_error(
+                        ERR_INTERNAL_ERROR,
+                        "role management requires persistent storage",
+                    )
+                    .await?;
+                    return Ok(true);
+                };
+
+                match storage
+                    .update_user_role(&target, &parsed_role.to_string())
+                    .await
+                {
+                    Ok(updated) => {
+                        self.audit_logger
+                            .log(
+                                AuditEvent::new("admin_set_user_role", AuditOutcome::Success)
+                                    .with_actor(&actor_username, actor_role.to_string())
+                                    .with_target(&target)
+                                    .with_peer_addr(self.peer_addr.to_string())
+                                    .with_detail(format!("role={}", updated.role)),
+                            )
+                            .await;
+                        self.send_message(Message::Ack(AckPayload { message_id: 0 }))
+                            .await?;
+                    }
+                    Err(err) => {
+                        self.send_storage_error("update_user_role", err).await?;
+                    }
+                }
+                Ok(true)
+            }
+            AdminCommand::BanUser {
+                target_username,
+                reason,
+            } => {
+                let Some(target) = self
+                    .validate_username_input(&target_username, "target username")
+                    .await?
+                else {
+                    return Ok(true);
+                };
+
+                let clean_reason = match validate_optional_detail(Some(&reason), "ban_reason") {
+                    Ok(cleaned) => cleaned,
+                    Err(err) => {
+                        self.send_storage_error("validate_ban_reason", err).await?;
+                        return Ok(true);
+                    }
+                };
+
+                if !actor_role.can_moderate() {
+                    self.audit_logger
+                        .log(
+                            AuditEvent::new("admin_ban_user", AuditOutcome::Denied)
+                                .with_actor(&actor_username, actor_role.to_string())
+                                .with_target(&target)
+                                .with_peer_addr(self.peer_addr.to_string())
+                                .with_detail("moderator or admin role required"),
+                        )
+                        .await;
+                    self.send_error(ERR_FORBIDDEN, "moderator or admin role required")
+                        .await?;
+                    return Ok(true);
+                }
+
+                if target == actor_username {
+                    self.send_error(ERR_BAD_REQUEST, "cannot ban yourself")
+                        .await?;
+                    return Ok(true);
+                }
+
+                let Some(storage) = self.storage.clone() else {
+                    self.send_error(ERR_INTERNAL_ERROR, "user bans require persistent storage")
+                        .await?;
+                    return Ok(true);
+                };
+
+                let target_user = match storage.get_user_by_username(&target).await {
+                    Ok(Some(user)) => user,
+                    Ok(None) => {
+                        self.send_error(ERR_NOT_FOUND, format!("user '{target}' not found"))
+                            .await?;
+                        return Ok(true);
+                    }
+                    Err(err) => {
+                        self.send_storage_error("get_user_by_username", err).await?;
+                        return Ok(true);
+                    }
+                };
+
+                let target_role = Role::parse(&target_user.role).unwrap_or(Role::User);
+                if !actor_role.outranks(target_role) {
+                    self.audit_logger
+                        .log(
+                            AuditEvent::new("admin_ban_user", AuditOutcome::Denied)
+                                .with_actor(&actor_username, actor_role.to_string())
+                                .with_target(&target)
+                                .with_peer_addr(self.peer_addr.to_string())
+                                .with_detail("insufficient role hierarchy"),
+                        )
+                        .await;
+                    self.send_error(ERR_FORBIDDEN, "cannot ban user of equal or higher role")
+                        .await?;
+                    return Ok(true);
+                }
+
+                match storage
+                    .set_user_banned(&target, true, clean_reason.as_deref())
+                    .await
+                {
+                    Ok(_) => {
+                        let disconnect_reason = clean_reason
+                            .as_deref()
+                            .map(|r| format!("account banned: {r}"))
+                            .unwrap_or_else(|| "account banned".to_string());
+                        for handle in self.session_registry.handles_for_user(&target) {
+                            handle.force_disconnect(disconnect_reason.clone());
+                        }
+                        self.dispatch_cross_node_admin_control(
+                            &actor_username,
+                            &target,
+                            None,
+                            Some(&disconnect_reason),
+                        )
+                        .await;
+                        self.audit_logger
+                            .log(
+                                AuditEvent::new("admin_ban_user", AuditOutcome::Success)
+                                    .with_actor(&actor_username, actor_role.to_string())
+                                    .with_target(&target)
+                                    .with_peer_addr(self.peer_addr.to_string())
+                                    .with_detail(
+                                        clean_reason.unwrap_or_else(|| "banned".to_string()),
+                                    ),
+                            )
+                            .await;
+                        self.send_message(Message::Ack(AckPayload { message_id: 0 }))
+                            .await?;
+                    }
+                    Err(err) => {
+                        self.send_storage_error("set_user_banned", err).await?;
+                    }
+                }
+                Ok(true)
+            }
+            AdminCommand::UnbanUser { target_username } => {
+                let Some(target) = self
+                    .validate_username_input(&target_username, "target username")
+                    .await?
+                else {
+                    return Ok(true);
+                };
+
+                if !actor_role.is_admin() {
+                    self.audit_logger
+                        .log(
+                            AuditEvent::new("admin_unban_user", AuditOutcome::Denied)
+                                .with_actor(&actor_username, actor_role.to_string())
+                                .with_peer_addr(self.peer_addr.to_string())
+                                .with_target(&target)
+                                .with_detail("admin role required"),
+                        )
+                        .await;
+                    self.send_error(ERR_FORBIDDEN, "admin role required")
+                        .await?;
+                    return Ok(true);
+                }
+
+                let Some(storage) = self.storage.clone() else {
+                    self.send_error(ERR_INTERNAL_ERROR, "user unbans require persistent storage")
+                        .await?;
+                    return Ok(true);
+                };
+
+                match storage.set_user_banned(&target, false, None).await {
+                    Ok(_) => {
+                        self.audit_logger
+                            .log(
+                                AuditEvent::new("admin_unban_user", AuditOutcome::Success)
+                                    .with_actor(&actor_username, actor_role.to_string())
+                                    .with_target(&target)
+                                    .with_peer_addr(self.peer_addr.to_string()),
+                            )
+                            .await;
+                        self.send_message(Message::Ack(AckPayload { message_id: 0 }))
+                            .await?;
+                    }
+                    Err(err) => {
+                        self.send_storage_error("set_user_banned", err).await?;
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    async fn dispatch_cross_node_admin_control(
+        &self,
+        actor_username: &str,
+        target_username: &str,
+        kick_room_id: Option<u64>,
+        reason: Option<&str>,
+    ) {
+        let Some(pubsub) = self.pubsub.clone() else {
+            return;
+        };
+        let nodes = match pubsub.lookup_user_nodes(target_username).await {
+            Ok(nodes) => nodes,
+            Err(err) => {
+                tracing::warn!(
+                    connection_id = %self.id,
+                    actor = %actor_username,
+                    target = %target_username,
+                    error = %err,
+                    "failed to look up remote nodes for cross-node admin enforcement"
+                );
+                return;
+            }
+        };
+        let local_node_id = pubsub.node_id().to_string();
+        for target_node in nodes {
+            if target_node == local_node_id {
+                continue;
+            }
+            let envelope = PubSubEnvelope::AdminControl {
+                origin_node_id: local_node_id.clone(),
+                target_node_id: target_node.clone(),
+                actor_username: actor_username.to_string(),
+                target_username: target_username.to_string(),
+                kick_room_id,
+                reason: reason.map(str::to_string),
+            };
+            match pubsub.publish_direct(&target_node, &envelope).await {
+                Ok(0) => {
+                    let _ = pubsub
+                        .prune_stale_user_node(target_username, &target_node)
+                        .await;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        connection_id = %self.id,
+                        actor = %actor_username,
+                        target = %target_username,
+                        target_node = %target_node,
+                        error = %err,
+                        "failed to publish cross-node admin enforcement envelope"
+                    );
+                }
             }
         }
     }
@@ -1383,13 +2113,13 @@ mod tests {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use auth::{Authenticator, Claims, JwtAuthenticator, Role};
-    use config::ReliabilityConfig;
+    use config::{RateLimitConfig, ReliabilityConfig, SecurityConfig};
     use protocol::{
-        AckPayload, AuthFailedPayload, AuthOkPayload, AuthPayload, ErrorPayload, Frame,
-        JoinRoomPayload, LeaveRoomPayload, MAGIC, Message, MessageType, PingPayload, PongPayload,
-        PresenceQueryPayload, PresenceSubscribePayload, PresenceUpdatePayload,
-        PrivateMessagePayload, ProtocolError, RoomMessagePayload, TypingIndicatorPayload,
-        TypingTarget, Version,
+        AckPayload, AdminActionPayload, AdminCommand, AuthFailedPayload, AuthOkPayload,
+        AuthPayload, ErrorPayload, Frame, JoinRoomPayload, LeaveRoomPayload, MAGIC, Message,
+        MessageType, PingPayload, PongPayload, PresenceQueryPayload, PresenceSubscribePayload,
+        PresenceUpdatePayload, PrivateMessagePayload, ProtocolError, RoomMessagePayload,
+        TypingIndicatorPayload, TypingTarget, Version,
     };
     use pubsub::{InMemoryPubSubHub, PubSubBackend, PubSubEnvelope};
     use storage::{ChatStorage, InMemoryStorage};
@@ -1398,8 +2128,8 @@ mod tests {
 
     use super::{Connection, ConnectionId, ConnectionState, DEFAULT_AUTH_TIMEOUT};
     use crate::error::{
-        ConnectionError, ERR_BAD_REQUEST, ERR_FORBIDDEN, ERR_NOT_FOUND, ERR_PROTOCOL_ERROR,
-        ERR_UNAUTHORIZED,
+        ConnectionError, ERR_BAD_REQUEST, ERR_FORBIDDEN, ERR_NOT_FOUND, ERR_PAYLOAD_TOO_LARGE,
+        ERR_PROTOCOL_ERROR, ERR_TOO_MANY_REQUESTS, ERR_UNAUTHORIZED,
     };
     use crate::framed::{FrameReader, FrameWriter};
     use crate::presence::PresenceManager;
@@ -3427,5 +4157,584 @@ mod tests {
         drop((alice_w, alice_r, bob2_w, bob2_r));
         alice_j.await.unwrap().unwrap();
         bob2_j.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_throttles_bursts_while_exempting_acks() {
+        let auth = test_authenticator();
+        let room_manager = RoomManager::new();
+        let session_registry = SessionRegistry::new();
+        let storage = Arc::new(InMemoryStorage::new());
+        let security = SecurityConfig {
+            rate_limit: RateLimitConfig {
+                messages_per_sec: 1,
+                burst_size: 4,
+                typing_per_sec: 1,
+                typing_burst_size: 1,
+                auth_attempts_per_min: 5,
+            },
+            ..SecurityConfig::default()
+        };
+
+        let (client_stream, server_stream) = duplex(8192);
+        let (client_read, client_write) = tokio::io::split(client_stream);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+        let mut conn = Connection::new(
+            ConnectionId(1),
+            test_addr(),
+            server_read,
+            server_write,
+            Arc::clone(&auth) as Arc<dyn Authenticator>,
+            room_manager,
+            session_registry,
+        )
+        .with_storage(Arc::clone(&storage) as Arc<dyn ChatStorage>)
+        .with_security_config(security);
+        let (tx, rx) = watch::channel(false);
+        let join = tokio::spawn(async move {
+            conn.run(rx).await?;
+            Ok::<_, ConnectionError>(conn.state().clone())
+        });
+        let mut writer = FrameWriter::new(client_write);
+        let mut reader = FrameReader::new(client_read);
+
+        let token = auth
+            .issue_token("alice", Role::User, Duration::from_secs(60))
+            .unwrap();
+        writer
+            .write_frame(&Frame::new(Message::Auth(AuthPayload {
+                username: "alice".to_string(),
+                token,
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.read_frame().await.unwrap().unwrap().message,
+            Message::AuthOk(AuthOkPayload)
+        );
+
+        // Exhaust general bucket (burst_size == 4): 4 pings allowed, 5th returns 429.
+        for _ in 0..4 {
+            writer
+                .write_frame(&Frame::new(Message::Ping(PingPayload)))
+                .await
+                .unwrap();
+            assert_eq!(
+                reader.read_frame().await.unwrap().unwrap().message,
+                Message::Pong(PongPayload)
+            );
+        }
+        writer
+            .write_frame(&Frame::new(Message::Ping(PingPayload)))
+            .await
+            .unwrap();
+        match reader.read_frame().await.unwrap().unwrap().message {
+            Message::Error(err) => assert_eq!(err.code, ERR_TOO_MANY_REQUESTS),
+            other => panic!("expected 429 rate limit error, got {other:?}"),
+        }
+
+        // Ack frames remain completely exempt even while general & typing buckets are empty.
+        writer
+            .write_frame(&Frame::new(Message::Ack(AckPayload { message_id: 999 })))
+            .await
+            .unwrap();
+
+        // Typing bucket is independent: 1 allowed, 2nd returns 429.
+        writer
+            .write_frame(&Frame::new(Message::TypingIndicator(
+                TypingIndicatorPayload {
+                    username: "alice".to_string(),
+                    target: TypingTarget::Direct("bob".to_string()),
+                    is_typing: true,
+                },
+            )))
+            .await
+            .unwrap();
+        writer
+            .write_frame(&Frame::new(Message::TypingIndicator(
+                TypingIndicatorPayload {
+                    username: "alice".to_string(),
+                    target: TypingTarget::Direct("bob".to_string()),
+                    is_typing: false,
+                },
+            )))
+            .await
+            .unwrap();
+        match reader.read_frame().await.unwrap().unwrap().message {
+            Message::Error(err) => assert_eq!(err.code, ERR_TOO_MANY_REQUESTS),
+            other => panic!("expected 429 typing limit error, got {other:?}"),
+        }
+
+        let audits = storage.list_audit_logs(20).await.unwrap();
+        assert!(
+            audits
+                .iter()
+                .any(|entry| entry.event_type == "rate_limit_exceeded"
+                    && entry.outcome == "denied")
+        );
+
+        let _ = tx.send(true);
+        join.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn input_validation_and_message_size_and_subscription_limits() {
+        let auth = test_authenticator();
+        let room_manager = RoomManager::new();
+        let session_registry = SessionRegistry::new();
+        let security = SecurityConfig {
+            max_message_bytes: 16,
+            max_rooms_per_conn: 1,
+            max_presence_watches_per_conn: 1,
+            ..SecurityConfig::default()
+        };
+
+        let (client_stream, server_stream) = duplex(8192);
+        let (client_read, client_write) = tokio::io::split(client_stream);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+        let mut conn = Connection::new(
+            ConnectionId(1),
+            test_addr(),
+            server_read,
+            server_write,
+            Arc::clone(&auth) as Arc<dyn Authenticator>,
+            room_manager,
+            session_registry,
+        )
+        .with_security_config(security);
+        let (tx, rx) = watch::channel(false);
+        let join = tokio::spawn(async move {
+            conn.run(rx).await?;
+            Ok::<_, ConnectionError>(conn.state().clone())
+        });
+        let mut writer = FrameWriter::new(client_write);
+        let mut reader = FrameReader::new(client_read);
+
+        let token = auth
+            .issue_token("alice", Role::User, Duration::from_secs(60))
+            .unwrap();
+        writer
+            .write_frame(&Frame::new(Message::Auth(AuthPayload {
+                username: "alice".to_string(),
+                token,
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.read_frame().await.unwrap().unwrap().message,
+            Message::AuthOk(AuthOkPayload)
+        );
+
+        // Max 1 room subscription: room 1 succeeds, room 2 fails with 400.
+        writer
+            .write_frame(&Frame::new(Message::JoinRoom(JoinRoomPayload {
+                room_id: 1,
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.read_frame().await.unwrap().unwrap().message,
+            Message::Ack(AckPayload { message_id: 1 })
+        );
+        writer
+            .write_frame(&Frame::new(Message::JoinRoom(JoinRoomPayload {
+                room_id: 2,
+            })))
+            .await
+            .unwrap();
+        match reader.read_frame().await.unwrap().unwrap().message {
+            Message::Error(err) => assert_eq!(err.code, ERR_BAD_REQUEST),
+            other => panic!("expected 400 room cap error, got {other:?}"),
+        }
+
+        // Max 1 presence watch: bob succeeds, carol fails with 400.
+        writer
+            .write_frame(&Frame::new(Message::PresenceSubscribe(
+                PresenceSubscribePayload {
+                    username: "bob".to_string(),
+                    subscribe: true,
+                },
+            )))
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.read_frame().await.unwrap().unwrap().message,
+            Message::Ack(AckPayload { message_id: 0 })
+        );
+        assert!(matches!(
+            reader.read_frame().await.unwrap().unwrap().message,
+            Message::PresenceUpdate(_)
+        ));
+        writer
+            .write_frame(&Frame::new(Message::PresenceSubscribe(
+                PresenceSubscribePayload {
+                    username: "carol".to_string(),
+                    subscribe: true,
+                },
+            )))
+            .await
+            .unwrap();
+        match reader.read_frame().await.unwrap().unwrap().message {
+            Message::Error(err) => assert_eq!(err.code, ERR_BAD_REQUEST),
+            other => panic!("expected 400 presence cap error, got {other:?}"),
+        }
+
+        // Oversized RoomMessage & PrivateMessage (> 16 bytes) rejected with 413.
+        writer
+            .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+                1,
+                "12345678901234567",
+            ))))
+            .await
+            .unwrap();
+        match reader.read_frame().await.unwrap().unwrap().message {
+            Message::Error(err) => assert_eq!(err.code, ERR_PAYLOAD_TOO_LARGE),
+            other => panic!("expected 413 payload too large error, got {other:?}"),
+        }
+        writer
+            .write_frame(&Frame::new(Message::PrivateMessage(
+                PrivateMessagePayload::new("bob", "12345678901234567"),
+            )))
+            .await
+            .unwrap();
+        match reader.read_frame().await.unwrap().unwrap().message {
+            Message::Error(err) => assert_eq!(err.code, ERR_PAYLOAD_TOO_LARGE),
+            other => panic!("expected 413 payload too large error, got {other:?}"),
+        }
+
+        let _ = tx.send(true);
+        join.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rbac_db_roles_kick_ban_unban_and_audit_logging() {
+        let auth = test_authenticator();
+        let room_manager = RoomManager::new();
+        let session_registry = SessionRegistry::new();
+        let storage = Arc::new(InMemoryStorage::new());
+        let storage_trait: Arc<dyn ChatStorage> = storage.clone();
+
+        storage.upsert_user("admin", "admin").await.unwrap();
+        storage.upsert_user("moduser", "moderator").await.unwrap();
+        storage.upsert_user("alice", "user").await.unwrap();
+
+        let spawn_conn = |id: ConnectionId| {
+            let (client_stream, server_stream) = duplex(8192);
+            let (client_read, client_write) = tokio::io::split(client_stream);
+            let (server_read, server_write) = tokio::io::split(server_stream);
+            let mut conn = Connection::new(
+                id,
+                test_addr(),
+                server_read,
+                server_write,
+                Arc::clone(&auth) as Arc<dyn Authenticator>,
+                room_manager.clone(),
+                session_registry.clone(),
+            )
+            .with_storage(Arc::clone(&storage_trait));
+            let (tx, rx) = watch::channel(false);
+            let join = tokio::spawn(async move {
+                conn.run(rx).await?;
+                Ok::<_, ConnectionError>(conn.state().clone())
+            });
+            (
+                FrameWriter::new(client_write),
+                FrameReader::new(client_read),
+                tx,
+                join,
+            )
+        };
+
+        let (mut admin_w, mut admin_r, _atx, admin_j) = spawn_conn(ConnectionId(1));
+        let (mut mod_w, mut mod_r, _mtx, mod_j) = spawn_conn(ConnectionId(2));
+        let (mut alice_w, mut alice_r, _alx, alice_j) = spawn_conn(ConnectionId(3));
+
+        // Intentionally issue Role::User JWT even for admin & moduser -> DB role overrides/governs.
+        for (user, w, r) in [
+            ("admin", &mut admin_w, &mut admin_r),
+            ("moduser", &mut mod_w, &mut mod_r),
+            ("alice", &mut alice_w, &mut alice_r),
+        ] {
+            let token = auth
+                .issue_token(user, Role::User, Duration::from_secs(60))
+                .unwrap();
+            w.write_frame(&Frame::new(Message::Auth(AuthPayload {
+                username: user.to_string(),
+                token,
+            })))
+            .await
+            .unwrap();
+            assert_eq!(
+                r.read_frame().await.unwrap().unwrap().message,
+                Message::AuthOk(AuthOkPayload)
+            );
+        }
+
+        // Alice tries to kick moduser -> denied 403.
+        alice_w
+            .write_frame(&Frame::new(Message::AdminAction(AdminActionPayload {
+                command: AdminCommand::KickFromRoom {
+                    room_id: 7,
+                    target_username: "moduser".to_string(),
+                },
+            })))
+            .await
+            .unwrap();
+        match alice_r.read_frame().await.unwrap().unwrap().message {
+            Message::Error(err) => assert_eq!(err.code, ERR_FORBIDDEN),
+            other => panic!("expected 403 forbidden, got {other:?}"),
+        }
+
+        // Alice joins room 7; moduser kicks alice -> alice receives Error(403) & is removed.
+        alice_w
+            .write_frame(&Frame::new(Message::JoinRoom(JoinRoomPayload {
+                room_id: 7,
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            alice_r.read_frame().await.unwrap().unwrap().message,
+            Message::Ack(AckPayload { message_id: 7 })
+        );
+        mod_w
+            .write_frame(&Frame::new(Message::AdminAction(AdminActionPayload {
+                command: AdminCommand::KickFromRoom {
+                    room_id: 7,
+                    target_username: "alice".to_string(),
+                },
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            mod_r.read_frame().await.unwrap().unwrap().message,
+            Message::Ack(AckPayload { message_id: 7 })
+        );
+        match alice_r.read_frame().await.unwrap().unwrap().message {
+            Message::Error(err) => assert_eq!(err.code, ERR_FORBIDDEN),
+            other => panic!("expected kick error, got {other:?}"),
+        }
+
+        // Moderator tries to ban admin -> 403; Admin bans alice -> alice forced disconnect!
+        mod_w
+            .write_frame(&Frame::new(Message::AdminAction(AdminActionPayload {
+                command: AdminCommand::BanUser {
+                    target_username: "admin".to_string(),
+                    reason: "nope".to_string(),
+                },
+            })))
+            .await
+            .unwrap();
+        match mod_r.read_frame().await.unwrap().unwrap().message {
+            Message::Error(err) => assert_eq!(err.code, ERR_FORBIDDEN),
+            other => panic!("expected 403 forbidden, got {other:?}"),
+        }
+
+        admin_w
+            .write_frame(&Frame::new(Message::AdminAction(AdminActionPayload {
+                command: AdminCommand::BanUser {
+                    target_username: "alice".to_string(),
+                    reason: "policy violation".to_string(),
+                },
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            admin_r.read_frame().await.unwrap().unwrap().message,
+            Message::Ack(AckPayload { message_id: 0 })
+        );
+        match alice_r.read_frame().await.unwrap().unwrap().message {
+            Message::Error(err) => assert_eq!(err.code, ERR_FORBIDDEN),
+            other => panic!("expected ban disconnect error, got {other:?}"),
+        }
+        assert_eq!(alice_r.read_frame().await.unwrap(), None);
+        alice_j.await.unwrap().unwrap();
+
+        // Admin unbans alice & promotes alice to moderator; alice can authenticate again.
+        admin_w
+            .write_frame(&Frame::new(Message::AdminAction(AdminActionPayload {
+                command: AdminCommand::UnbanUser {
+                    target_username: "alice".to_string(),
+                },
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            admin_r.read_frame().await.unwrap().unwrap().message,
+            Message::Ack(AckPayload { message_id: 0 })
+        );
+        admin_w
+            .write_frame(&Frame::new(Message::AdminAction(AdminActionPayload {
+                command: AdminCommand::SetUserRole {
+                    target_username: "alice".to_string(),
+                    role: "moderator".to_string(),
+                },
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            admin_r.read_frame().await.unwrap().unwrap().message,
+            Message::Ack(AckPayload { message_id: 0 })
+        );
+
+        let audits = storage.list_audit_logs(50).await.unwrap();
+        assert!(
+            audits
+                .iter()
+                .any(|entry| entry.event_type == "admin_ban_user" && entry.outcome == "success")
+        );
+        assert!(
+            audits
+                .iter()
+                .any(|entry| entry.event_type == "admin_unban_user" && entry.outcome == "success")
+        );
+
+        drop((admin_w, admin_r, mod_w, mod_r));
+        admin_j.await.unwrap().unwrap();
+        mod_j.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_returns_413_and_records_audit_log() {
+        let auth = test_authenticator();
+        let storage = Arc::new(InMemoryStorage::new());
+        let storage_trait: Arc<dyn ChatStorage> = storage.clone();
+
+        let (client_stream, server_stream) = duplex(8192);
+        let (client_read, mut client_raw_write) = tokio::io::split(client_stream);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+        let (tx, rx) = watch::channel(false);
+
+        let security_cfg = config::SecurityConfig {
+            max_frame_bytes: 64,
+            max_message_bytes: 32,
+            ..config::SecurityConfig::default()
+        };
+        let mut conn = Connection::new(
+            ConnectionId(55),
+            test_addr(),
+            server_read,
+            server_write,
+            auth,
+            RoomManager::new(),
+            SessionRegistry::new(),
+        )
+        .with_storage(storage_trait)
+        .with_security_config(security_cfg);
+        let join = tokio::spawn(async move { conn.run(rx).await });
+
+        // Write a valid header whose payload length (128) exceeds max_frame_bytes (64).
+        let mut raw_header = [0u8; protocol::HEADER_SIZE];
+        raw_header[0..2].copy_from_slice(&MAGIC.to_be_bytes());
+        raw_header[2] = Version::V1.as_u8();
+        raw_header[3] = MessageType::RoomMessage as u8;
+        raw_header[4..8].copy_from_slice(&128u32.to_be_bytes());
+        client_raw_write.write_all(&raw_header).await.unwrap();
+        client_raw_write.flush().await.unwrap();
+
+        let mut reader = FrameReader::new(client_read);
+        match reader.read_frame().await.unwrap().unwrap().message {
+            Message::Error(err) => assert_eq!(err.code, ERR_PAYLOAD_TOO_LARGE),
+            other => panic!("expected 413 Error frame, got {other:?}"),
+        }
+
+        let res = join.await.unwrap();
+        assert!(matches!(
+            res,
+            Err(ConnectionError::Protocol(ProtocolError::FrameTooLarge))
+        ));
+
+        let audits = storage.list_audit_logs(10).await.unwrap();
+        assert!(
+            audits
+                .iter()
+                .any(|entry| entry.event_type == "frame_too_large" && entry.outcome == "denied")
+        );
+        let _ = tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn rate_limit_audit_logging_is_throttled_within_cooldown() {
+        let auth = test_authenticator();
+        let storage = Arc::new(InMemoryStorage::new());
+        let storage_trait: Arc<dyn ChatStorage> = storage.clone();
+
+        let (client_stream, server_stream) = duplex(8192);
+        let (client_read, client_write) = tokio::io::split(client_stream);
+        let (server_read, server_write) = tokio::io::split(server_stream);
+        let (tx, rx) = watch::channel(false);
+
+        let security_cfg = config::SecurityConfig {
+            rate_limit: config::RateLimitConfig {
+                messages_per_sec: 1,
+                burst_size: 1,
+                typing_per_sec: 1,
+                typing_burst_size: 1,
+                auth_attempts_per_min: 10,
+            },
+            ..config::SecurityConfig::default()
+        };
+        let mut conn = Connection::new(
+            ConnectionId(56),
+            test_addr(),
+            server_read,
+            server_write,
+            auth.clone(),
+            RoomManager::new(),
+            SessionRegistry::new(),
+        )
+        .with_storage(storage_trait)
+        .with_security_config(security_cfg);
+        let join = tokio::spawn(async move { conn.run(rx).await });
+
+        let mut writer = FrameWriter::new(client_write);
+        let mut reader = FrameReader::new(client_read);
+
+        let token = auth
+            .issue_token("alice", auth::Role::User, Duration::from_secs(60))
+            .unwrap();
+        writer
+            .write_frame(&Frame::new(Message::Auth(AuthPayload {
+                username: "alice".to_string(),
+                token,
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.read_frame().await.unwrap().unwrap().message,
+            Message::AuthOk(AuthOkPayload)
+        );
+
+        // Consume the single general token with Ping -> Pong.
+        writer
+            .write_frame(&Frame::new(Message::Ping(PingPayload)))
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.read_frame().await.unwrap().unwrap().message,
+            Message::Pong(PongPayload)
+        );
+
+        // Trigger 4 rapid rate-limited Pings -> all return 429, but only 1 audit row is persisted.
+        for _ in 0..4 {
+            writer
+                .write_frame(&Frame::new(Message::Ping(PingPayload)))
+                .await
+                .unwrap();
+            match reader.read_frame().await.unwrap().unwrap().message {
+                Message::Error(err) => assert_eq!(err.code, ERR_TOO_MANY_REQUESTS),
+                other => panic!("expected 429 error, got {other:?}"),
+            }
+        }
+
+        let audits = storage.list_audit_logs(20).await.unwrap();
+        let rate_limit_audits = audits
+            .iter()
+            .filter(|entry| entry.event_type == "rate_limit_exceeded")
+            .count();
+        assert_eq!(rate_limit_audits, 1);
+
+        let _ = tx.send(true);
+        drop((writer, reader));
+        join.await.unwrap().unwrap();
     }
 }
