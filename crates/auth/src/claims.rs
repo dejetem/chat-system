@@ -3,13 +3,42 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 /// Role assigned to an authenticated user for RBAC checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     #[default]
     User,
     Moderator,
     Admin,
+}
+
+impl Role {
+    /// Parses a role label case-insensitively after trimming whitespace.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "user" => Some(Role::User),
+            "moderator" => Some(Role::Moderator),
+            "admin" => Some(Role::Admin),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this role has moderation privileges (`Moderator` or `Admin`).
+    pub fn can_moderate(self) -> bool {
+        matches!(self, Role::Moderator | Role::Admin)
+    }
+
+    /// Returns `true` if this role has full administrative privileges.
+    pub fn is_admin(self) -> bool {
+        matches!(self, Role::Admin)
+    }
+
+    /// Returns `true` when `self` strictly outranks `other` in the RBAC hierarchy.
+    pub fn outranks(self, other: Role) -> bool {
+        self > other
+    }
 }
 
 impl fmt::Display for Role {

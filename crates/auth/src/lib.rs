@@ -182,4 +182,28 @@ mod tests {
             AuthError::MissingCredentials
         );
     }
+
+    #[test]
+    fn role_hierarchy_and_parsing_behave_as_expected() {
+        assert_eq!(Role::parse(" user "), Some(Role::User));
+        assert_eq!(Role::parse("MODERATOR"), Some(Role::Moderator));
+        assert_eq!(Role::parse("Admin"), Some(Role::Admin));
+        assert_eq!(Role::parse("superadmin"), None);
+
+        assert!(Role::User < Role::Moderator);
+        assert!(Role::Moderator < Role::Admin);
+
+        assert!(!Role::User.can_moderate());
+        assert!(Role::Moderator.can_moderate());
+        assert!(Role::Admin.can_moderate());
+
+        assert!(!Role::User.is_admin());
+        assert!(!Role::Moderator.is_admin());
+        assert!(Role::Admin.is_admin());
+
+        assert!(Role::Admin.outranks(Role::Moderator));
+        assert!(Role::Moderator.outranks(Role::User));
+        assert!(!Role::Moderator.outranks(Role::Moderator));
+        assert!(!Role::User.outranks(Role::Moderator));
+    }
 }
