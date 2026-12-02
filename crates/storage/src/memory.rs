@@ -6,10 +6,12 @@ use chrono::Utc;
 
 use crate::error::StorageError;
 use crate::models::{
-    NewPrivateMessage, NewRoomMessage, PersistOutcome, StoredMessage, StoredRoom, StoredUser,
-    clamp_history_limit, default_room_name, validate_ciphertext, validate_message_id,
-    validate_optional_client_msg_id, validate_optional_media_key, validate_role, validate_room_id,
-    validate_room_name, validate_username,
+    NewAuditLog, NewPrivateMessage, NewRoomMessage, PersistOutcome, StoredAuditLog, StoredMessage,
+    StoredRoom, StoredUser, clamp_history_limit, default_room_name, validate_audit_event_type,
+    validate_audit_outcome, validate_ciphertext, validate_message_id,
+    validate_optional_client_msg_id, validate_optional_detail, validate_optional_media_key,
+    validate_optional_peer_addr, validate_role, validate_room_id, validate_room_name,
+    validate_username,
 };
 use crate::repository::ChatStorage;
 
@@ -17,6 +19,7 @@ use crate::repository::ChatStorage;
 struct MemoryState {
     next_user_id: i64,
     next_message_id: u64,
+    next_audit_id: i64,
     users: HashMap<String, StoredUser>,
     rooms: HashMap<u64, StoredRoom>,
     messages: Vec<StoredMessage>,
@@ -25,6 +28,7 @@ struct MemoryState {
     room_message_indices: HashMap<u64, Vec<usize>>,
     offline_queues: HashMap<String, Vec<usize>>,
     acked_messages: HashSet<(String, u64)>,
+    audit_logs: Vec<StoredAuditLog>,
 }
 
 impl Default for MemoryState {
@@ -32,6 +36,7 @@ impl Default for MemoryState {
         Self {
             next_user_id: 1,
             next_message_id: 1,
+            next_audit_id: 1,
             users: HashMap::new(),
             rooms: HashMap::new(),
             messages: Vec::new(),
@@ -40,6 +45,7 @@ impl Default for MemoryState {
             room_message_indices: HashMap::new(),
             offline_queues: HashMap::new(),
             acked_messages: HashSet::new(),
+            audit_logs: Vec::new(),
         }
     }
 }
@@ -60,6 +66,8 @@ impl MemoryState {
             username: username.to_string(),
             role: role.to_string(),
             public_key: None,
+            banned: false,
+            ban_reason: None,
             created_at: Utc::now(),
         };
         self.users.insert(username.to_string(), user.clone());
@@ -117,6 +125,104 @@ impl ChatStorage for InMemoryStorage {
         let role = validate_role(role)?;
         let mut state = self.inner.write().expect("in-memory storage lock poisoned");
         Ok(state.ensure_user(&username, &role, true))
+    }
+
+    async fn ensure_user_on_login(
+        &self,
+        username: &str,
+        default_role: &str,
+    ) -> Result<StoredUser, StorageError> {
+        let username = validate_username(username)?;
+        let role = validate_role(default_role)?;
+        let mut state = self.inner.write().expect("in-memory storage lock poisoned");
+        Ok(state.ensure_user(&username, &role, false))
+    }
+
+    async fn update_user_role(
+        &self,
+        username: &str,
+        role: &str,
+    ) -> Result<StoredUser, StorageError> {
+        let username = validate_username(username)?;
+        let role = validate_role(role)?;
+        let mut state = self.inner.write().expect("in-memory storage lock poisoned");
+        let user = state
+            .users
+            .get_mut(&username)
+            .ok_or_else(|| StorageError::NotFound(format!("user '{username}' not found")))?;
+        user.role = role;
+        Ok(user.clone())
+    }
+
+    async fn set_user_banned(
+        &self,
+        username: &str,
+        banned: bool,
+        reason: Option<&str>,
+    ) -> Result<StoredUser, StorageError> {
+        let username = validate_username(username)?;
+        let clean_reason = if banned {
+            validate_optional_detail(reason, "ban_reason")?
+        } else {
+            None
+        };
+        let mut state = self.inner.write().expect("in-memory storage lock poisoned");
+        let user = state
+            .users
+            .get_mut(&username)
+            .ok_or_else(|| StorageError::NotFound(format!("user '{username}' not found")))?;
+        user.banned = banned;
+        user.ban_reason = clean_reason;
+        Ok(user.clone())
+    }
+
+    async fn record_audit_log(&self, entry: NewAuditLog) -> Result<StoredAuditLog, StorageError> {
+        let event_type = validate_audit_event_type(&entry.event_type)?;
+        let actor_username = entry
+            .actor_username
+            .as_deref()
+            .map(validate_username)
+            .transpose()?;
+        let actor_role = entry.actor_role.as_deref().map(validate_role).transpose()?;
+        let target_username = entry
+            .target_username
+            .as_deref()
+            .map(validate_username)
+            .transpose()?;
+        if let Some(room_id) = entry.room_id {
+            validate_room_id(room_id)?;
+        }
+        let peer_addr = validate_optional_peer_addr(entry.peer_addr.as_deref())?;
+        let outcome = validate_audit_outcome(&entry.outcome)?;
+        let detail = validate_optional_detail(entry.detail.as_deref(), "audit detail")?;
+
+        let mut state = self.inner.write().expect("in-memory storage lock poisoned");
+        let id = state.next_audit_id;
+        state.next_audit_id += 1;
+        let stored = StoredAuditLog {
+            id,
+            event_type,
+            actor_username,
+            actor_role,
+            target_username,
+            room_id: entry.room_id,
+            peer_addr,
+            outcome,
+            detail,
+            created_at: Utc::now(),
+        };
+        state.audit_logs.push(stored.clone());
+        Ok(stored)
+    }
+
+    async fn list_audit_logs(&self, limit: usize) -> Result<Vec<StoredAuditLog>, StorageError> {
+        let capped = clamp_history_limit(limit);
+        if capped == 0 {
+            return Ok(Vec::new());
+        }
+        let state = self.inner.read().expect("in-memory storage lock poisoned");
+        let start = state.audit_logs.len().saturating_sub(capped);
+        Ok(state.audit_logs[start..].to_vec())
     }
 
     async fn set_user_public_key(
@@ -439,7 +545,7 @@ impl ChatStorage for InMemoryStorage {
 #[cfg(test)]
 mod tests {
     use super::InMemoryStorage;
-    use crate::models::{MAX_HISTORY_LIMIT, NewPrivateMessage, NewRoomMessage};
+    use crate::models::{MAX_HISTORY_LIMIT, NewAuditLog, NewPrivateMessage, NewRoomMessage};
     use crate::repository::ChatStorage;
 
     #[tokio::test]
@@ -719,5 +825,66 @@ mod tests {
         );
         assert!(!store.enqueue_offline_message("bob", 999_999).await.unwrap());
         assert!(!store.ack_message("bob", 999_999).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn rbac_role_preservation_ban_lifecycle_and_audit_logs() {
+        let store = InMemoryStorage::new();
+
+        // ensure_user_on_login seeds absent users cleanly without clobbering existing DB roles.
+        let seeded = store.ensure_user_on_login("alice", "user").await.unwrap();
+        assert_eq!(seeded.role, "user");
+        assert!(!seeded.banned);
+
+        let updated = store.update_user_role("alice", "moderator").await.unwrap();
+        assert_eq!(updated.role, "moderator");
+        let relogin = store.ensure_user_on_login("alice", "user").await.unwrap();
+        assert_eq!(relogin.role, "moderator");
+
+        // Missing user updates return NotFound.
+        assert!(store.update_user_role("ghost", "admin").await.is_err());
+        assert!(
+            store
+                .set_user_banned("ghost", true, Some("spam"))
+                .await
+                .is_err()
+        );
+
+        // Ban and unban lifecycle clears ban_reason cleanly.
+        let banned = store
+            .set_user_banned("alice", true, Some("  flooding room  "))
+            .await
+            .unwrap();
+        assert!(banned.banned);
+        assert_eq!(banned.ban_reason.as_deref(), Some("flooding room"));
+
+        let unbanned = store
+            .set_user_banned("alice", false, Some("ignored"))
+            .await
+            .unwrap();
+        assert!(!unbanned.banned);
+        assert_eq!(unbanned.ban_reason, None);
+
+        // Audit logs validate fields and return newest N in ascending ID order.
+        for i in 1..=3 {
+            store
+                .record_audit_log(NewAuditLog {
+                    event_type: format!("event_{i}"),
+                    actor_username: Some("alice".to_string()),
+                    actor_role: Some("moderator".to_string()),
+                    target_username: Some("bob".to_string()),
+                    room_id: Some(i),
+                    peer_addr: Some("127.0.0.1:5000".to_string()),
+                    outcome: "success".to_string(),
+                    detail: Some(format!("step {i}")),
+                })
+                .await
+                .unwrap();
+        }
+        let latest_two = store.list_audit_logs(2).await.unwrap();
+        assert_eq!(latest_two.len(), 2);
+        assert_eq!(latest_two[0].event_type, "event_2");
+        assert_eq!(latest_two[1].event_type, "event_3");
+        assert!(store.list_audit_logs(0).await.unwrap().is_empty());
     }
 }

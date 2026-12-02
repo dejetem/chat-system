@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -6,21 +7,27 @@ use std::time::Duration;
 use anyhow::Context;
 use auth::Authenticator;
 use cluster::{ClusterMembership, NodeInfo};
-use config::{ReliabilityConfig, ServerConfig};
+use config::{ReliabilityConfig, SecurityConfig, ServerConfig};
 use protocol::{
-    Frame, Message, PrivateMessagePayload, RoomMessagePayload, TypingIndicatorPayload, TypingTarget,
+    ErrorPayload, Frame, Message, PrivateMessagePayload, RoomMessagePayload,
+    TypingIndicatorPayload, TypingTarget,
 };
 use pubsub::{PubSubBackend, PubSubEnvelope};
 use storage::{ChatStorage, DEFAULT_HISTORY_LIMIT};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::audit::{AuditEvent, AuditLogger, AuditOutcome};
 use crate::connection::{Connection, ConnectionId, DEFAULT_AUTH_TIMEOUT};
+use crate::error::ERR_FORBIDDEN;
 use crate::presence::PresenceManager;
+use crate::rate_limit::IpRateLimiter;
 use crate::reliability::IdempotencyStore;
 use crate::room::RoomManager;
 use crate::session::{DirectDelivery, SessionRegistry};
+use crate::tls::TlsAcceptorConfig;
 
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,6 +56,9 @@ pub struct Server {
     session_registry: SessionRegistry,
     presence_manager: PresenceManager,
     reliability_config: ReliabilityConfig,
+    security_config: SecurityConfig,
+    ip_rate_limiter: IpRateLimiter,
+    tls: Option<TlsAcceptorConfig>,
     idempotency_store: IdempotencyStore,
     storage: Option<Arc<dyn ChatStorage>>,
     pubsub: Option<Arc<dyn PubSubBackend>>,
@@ -67,6 +77,8 @@ impl Server {
     ) -> Self {
         let session_registry = SessionRegistry::for_node(node.node_id.clone());
         let reliability_config = ReliabilityConfig::default();
+        let security_config = SecurityConfig::default();
+        let ip_rate_limiter = IpRateLimiter::new(&security_config.rate_limit);
         let idempotency_store = IdempotencyStore::new(reliability_config.dedup_cache_capacity);
         Self {
             config,
@@ -76,6 +88,9 @@ impl Server {
             session_registry,
             presence_manager: PresenceManager::new(),
             reliability_config,
+            security_config,
+            ip_rate_limiter,
+            tls: None,
             idempotency_store,
             storage: None,
             pubsub: None,
@@ -176,6 +191,29 @@ impl Server {
         &self.reliability_config
     }
 
+    /// Overrides the security configuration (rate limits, size bounds, TLS settings) for accepted connections.
+    pub fn with_security_config(mut self, config: SecurityConfig) -> Self {
+        self.ip_rate_limiter = IpRateLimiter::new(&config.rate_limit);
+        self.security_config = config;
+        self
+    }
+
+    /// Returns a reference to the configured [`SecurityConfig`].
+    pub fn security_config(&self) -> &SecurityConfig {
+        &self.security_config
+    }
+
+    /// Attaches a configured TLS acceptor to terminate TLS on every accepted TCP socket.
+    pub fn with_tls(mut self, tls: TlsAcceptorConfig) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// Returns `true` when TLS termination is configured on this server.
+    pub fn is_tls_enabled(&self) -> bool {
+        self.tls.is_some()
+    }
+
     /// Returns the number of currently active client connections.
     pub fn active_connections(&self) -> usize {
         self.active_connections.load(Ordering::Relaxed)
@@ -250,6 +288,7 @@ impl Server {
         let relay_handle: Option<JoinHandle<()>> = self.pubsub.as_ref().map(|pubsub| {
             let events_rx = pubsub.subscribe_events();
             let local_node_id = pubsub.node_id().to_string();
+            let pubsub_backend = Arc::clone(pubsub);
             let room_manager = self.room_manager.clone();
             let session_registry = self.session_registry.clone();
             let presence_manager = self.presence_manager.clone();
@@ -257,6 +296,7 @@ impl Server {
             let relay_shutdown = shutdown_tx.subscribe();
             tokio::spawn(run_pubsub_relay(
                 local_node_id,
+                pubsub_backend,
                 room_manager,
                 session_registry,
                 presence_manager,
@@ -284,50 +324,82 @@ impl Server {
                             if let Err(err) = stream.set_nodelay(true) {
                                 tracing::debug!(peer = %peer_addr, error = %err, "failed to set TCP_NODELAY");
                             }
-                            let (reader, writer) = stream.into_split();
                             let conn_id = ConnectionId(next_conn_id.fetch_add(1, Ordering::Relaxed));
-                            let conn_shutdown = shutdown_tx.subscribe();
+                            let ctx = ConnectionSpawnContext {
+                                conn_id,
+                                peer_addr,
+                                authenticator: Arc::clone(&self.authenticator),
+                                room_manager: self.room_manager.clone(),
+                                session_registry: self.session_registry.clone(),
+                                presence_manager: self.presence_manager.clone(),
+                                reliability_config: self.reliability_config.clone(),
+                                security_config: self.security_config.clone(),
+                                ip_rate_limiter: self.ip_rate_limiter.clone(),
+                                idempotency_store: self.idempotency_store.clone(),
+                                storage: self.storage.clone(),
+                                pubsub: self.pubsub.clone(),
+                                room_history_limit: self.room_history_limit,
+                                auth_timeout: self.auth_timeout,
+                                shutdown_rx: shutdown_tx.subscribe(),
+                            };
                             let guard = ActiveConnectionGuard::new(Arc::clone(&self.active_connections));
-                            let authenticator = Arc::clone(&self.authenticator);
-                            let room_manager = self.room_manager.clone();
-                            let session_registry = self.session_registry.clone();
-                            let presence_manager = self.presence_manager.clone();
-                            let reliability_config = self.reliability_config.clone();
-                            let idempotency_store = self.idempotency_store.clone();
-                            let storage = self.storage.clone();
-                            let pubsub = self.pubsub.clone();
-                            let room_history_limit = self.room_history_limit;
-                            let auth_timeout = self.auth_timeout;
+                            let tls = self.tls.clone();
 
                             tasks.spawn(async move {
                                 let _guard = guard;
-                                let mut conn = Connection::new(
-                                    conn_id,
-                                    peer_addr,
-                                    reader,
-                                    writer,
-                                    authenticator,
-                                    room_manager,
-                                    session_registry,
-                                )
-                                .with_presence_manager(presence_manager)
-                                .with_reliability_config(reliability_config)
-                                .with_idempotency_store(idempotency_store)
-                                .with_auth_timeout(auth_timeout)
-                                .with_room_history_limit(room_history_limit);
-                                if let Some(storage) = storage {
-                                    conn = conn.with_storage(storage);
-                                }
-                                if let Some(pubsub) = pubsub {
-                                    conn = conn.with_pubsub(pubsub);
-                                }
-                                if let Err(err) = conn.run(conn_shutdown).await {
-                                    tracing::debug!(
-                                        connection_id = %conn_id,
-                                        peer = %peer_addr,
-                                        error = %err,
-                                        "connection closed with error"
-                                    );
+                                if let Some(tls_acceptor) = tls {
+                                    let audit_logger = AuditLogger::new(ctx.storage.clone());
+                                    let tls_res = tokio::time::timeout(
+                                        tls_acceptor.handshake_timeout(),
+                                        tls_acceptor.accept(stream),
+                                    )
+                                    .await;
+                                    let tls_stream = match tls_res {
+                                        Ok(Ok(tls_stream)) => tls_stream,
+                                        Ok(Err(err)) => {
+                                            tracing::warn!(
+                                                connection_id = %ctx.conn_id,
+                                                peer = %ctx.peer_addr,
+                                                error = %err,
+                                                "TLS handshake failed"
+                                            );
+                                            audit_logger
+                                                .log(
+                                                    AuditEvent::new(
+                                                        "tls_handshake_failed",
+                                                        AuditOutcome::Failure,
+                                                    )
+                                                    .with_peer_addr(ctx.peer_addr.to_string())
+                                                    .with_detail(err.to_string()),
+                                                )
+                                                .await;
+                                            return;
+                                        }
+                                        Err(_) => {
+                                            tracing::warn!(
+                                                connection_id = %ctx.conn_id,
+                                                peer = %ctx.peer_addr,
+                                                timeout_ms = tls_acceptor.handshake_timeout().as_millis(),
+                                                "TLS handshake timed out"
+                                            );
+                                            audit_logger
+                                                .log(
+                                                    AuditEvent::new(
+                                                        "tls_handshake_failed",
+                                                        AuditOutcome::Failure,
+                                                    )
+                                                    .with_peer_addr(ctx.peer_addr.to_string())
+                                                    .with_detail("tls_handshake_timeout"),
+                                                )
+                                                .await;
+                                            return;
+                                        }
+                                    };
+                                    let (tls_reader, tls_writer) = tokio::io::split(tls_stream);
+                                    run_connection_task(ctx, tls_reader, tls_writer).await;
+                                } else {
+                                    let (reader, writer) = stream.into_split();
+                                    run_connection_task(ctx, reader, writer).await;
                                 }
                             });
                         }
@@ -477,8 +549,10 @@ async fn reap_and_cleanup(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_pubsub_relay(
     local_node_id: String,
+    pubsub: Arc<dyn PubSubBackend>,
     room_manager: RoomManager,
     session_registry: SessionRegistry,
     presence_manager: PresenceManager,
@@ -594,6 +668,44 @@ async fn run_pubsub_relay(
                                 .await;
                         }
                     }
+                    Ok(PubSubEnvelope::AdminControl {
+                        target_node_id,
+                        actor_username,
+                        target_username,
+                        kick_room_id,
+                        reason,
+                        ..
+                    }) => {
+                        if target_node_id != local_node_id {
+                            continue;
+                        }
+                        if let Some(room_id) = kick_room_id {
+                            for handle in session_registry.handles_for_user(&target_username) {
+                                if room_manager.leave_room(room_id, handle.id()) {
+                                    if let Err(err) = pubsub.unsubscribe_room(room_id).await {
+                                        tracing::warn!(
+                                            node_id = %local_node_id,
+                                            room_id,
+                                            error = %err,
+                                            "failed to unsubscribe room from Pub/Sub after cross-node kick"
+                                        );
+                                    }
+                                    let _ = handle.try_send(Frame::new(Message::Error(ErrorPayload {
+                                        code: ERR_FORBIDDEN,
+                                        message: format!(
+                                            "kicked from room {room_id} by {actor_username}"
+                                        ),
+                                    })));
+                                }
+                            }
+                        } else {
+                            let disconnect_reason =
+                                reason.unwrap_or_else(|| "account banned".to_string());
+                            for handle in session_registry.handles_for_user(&target_username) {
+                                handle.force_disconnect(disconnect_reason.clone());
+                            }
+                        }
+                    }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         tracing::warn!(
                             node_id = %local_node_id,
@@ -605,6 +717,63 @@ async fn run_pubsub_relay(
                 }
             }
         }
+    }
+}
+
+struct ConnectionSpawnContext {
+    conn_id: ConnectionId,
+    peer_addr: SocketAddr,
+    authenticator: Arc<dyn Authenticator>,
+    room_manager: RoomManager,
+    session_registry: SessionRegistry,
+    presence_manager: PresenceManager,
+    reliability_config: ReliabilityConfig,
+    security_config: SecurityConfig,
+    ip_rate_limiter: IpRateLimiter,
+    idempotency_store: IdempotencyStore,
+    storage: Option<Arc<dyn ChatStorage>>,
+    pubsub: Option<Arc<dyn PubSubBackend>>,
+    room_history_limit: usize,
+    auth_timeout: Duration,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+async fn run_connection_task<R, W>(ctx: ConnectionSpawnContext, reader: R, writer: W)
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let conn_id = ctx.conn_id;
+    let peer_addr = ctx.peer_addr;
+    let mut conn = Connection::new(
+        conn_id,
+        peer_addr,
+        reader,
+        writer,
+        ctx.authenticator,
+        ctx.room_manager,
+        ctx.session_registry,
+    )
+    .with_presence_manager(ctx.presence_manager)
+    .with_reliability_config(ctx.reliability_config)
+    .with_security_config(ctx.security_config)
+    .with_ip_rate_limiter(ctx.ip_rate_limiter)
+    .with_idempotency_store(ctx.idempotency_store)
+    .with_auth_timeout(ctx.auth_timeout)
+    .with_room_history_limit(ctx.room_history_limit);
+    if let Some(storage) = ctx.storage {
+        conn = conn.with_storage(storage);
+    }
+    if let Some(pubsub) = ctx.pubsub {
+        conn = conn.with_pubsub(pubsub);
+    }
+    if let Err(err) = conn.run(ctx.shutdown_rx).await {
+        tracing::debug!(
+            connection_id = %conn_id,
+            peer = %peer_addr,
+            error = %err,
+            "connection closed with error"
+        );
     }
 }
 

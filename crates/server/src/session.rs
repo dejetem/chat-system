@@ -156,6 +156,16 @@ impl SessionRegistry {
         state.user_sessions.get(username).map_or(0, HashMap::len)
     }
 
+    /// Returns all active local connection handles belonging to `username`.
+    pub fn handles_for_user(&self, username: &str) -> Vec<ConnectionHandle> {
+        let state = self.inner.read().expect("session registry lock poisoned");
+        state
+            .user_sessions
+            .get(username)
+            .map(|sessions| sessions.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Returns the number of distinct authenticated users with active local sessions.
     pub fn online_user_count(&self) -> usize {
         let state = self.inner.read().expect("session registry lock poisoned");

@@ -1608,9 +1608,12 @@ dependencies = [
  "config",
  "protocol",
  "pubsub",
+ "rustls",
+ "rustls-pki-types",
  "storage",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 

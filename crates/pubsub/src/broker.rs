@@ -50,7 +50,8 @@ pub trait PubSubBackend: Send + Sync {
     /// Publishes a [`PubSubEnvelope::RoomBroadcast`] to the target room's cluster channel, returning subscriber count.
     async fn publish_room(&self, envelope: &PubSubEnvelope) -> Result<usize, PubSubError>;
 
-    /// Publishes a [`PubSubEnvelope::DirectMessage`] directly to `target_node_id`'s channel, returning subscriber count.
+    /// Publishes a [`PubSubEnvelope::DirectMessage`] or [`PubSubEnvelope::AdminControl`] directly
+    /// to `target_node_id`'s channel, returning subscriber count.
     async fn publish_direct(
         &self,
         target_node_id: &str,

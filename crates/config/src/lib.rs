@@ -5,6 +5,7 @@ pub mod database;
 pub mod media;
 pub mod redis;
 pub mod reliability;
+pub mod security;
 pub mod server;
 
 pub use app::Config;
@@ -14,6 +15,7 @@ pub use database::DatabaseConfig;
 pub use media::MediaConfig;
 pub use redis::RedisConfig;
 pub use reliability::ReliabilityConfig;
+pub use security::{RateLimitConfig, SecurityConfig, TlsConfig};
 pub use server::ServerConfig;
 
 use std::env;
@@ -130,6 +132,57 @@ impl Config {
                     .unwrap_or_else(|| "4096".into())
                     .parse()
                     .expect("Invalid RELIABILITY_DEDUP_CACHE_CAPACITY"),
+            },
+
+            security: SecurityConfig {
+                tls: TlsConfig {
+                    cert_path: non_empty_env("TLS_CERT_PATH"),
+                    key_path: non_empty_env("TLS_KEY_PATH"),
+                    handshake_timeout_secs: non_empty_env("TLS_HANDSHAKE_TIMEOUT_SECS")
+                        .unwrap_or_else(|| "10".into())
+                        .parse()
+                        .expect("Invalid TLS_HANDSHAKE_TIMEOUT_SECS"),
+                },
+                rate_limit: RateLimitConfig {
+                    messages_per_sec: non_empty_env("RATE_LIMIT_MESSAGES_PER_SEC")
+                        .unwrap_or_else(|| "20".into())
+                        .parse()
+                        .expect("Invalid RATE_LIMIT_MESSAGES_PER_SEC"),
+                    burst_size: non_empty_env("RATE_LIMIT_BURST_SIZE")
+                        .unwrap_or_else(|| "40".into())
+                        .parse()
+                        .expect("Invalid RATE_LIMIT_BURST_SIZE"),
+                    typing_per_sec: non_empty_env("RATE_LIMIT_TYPING_PER_SEC")
+                        .unwrap_or_else(|| "10".into())
+                        .parse()
+                        .expect("Invalid RATE_LIMIT_TYPING_PER_SEC"),
+                    typing_burst_size: non_empty_env("RATE_LIMIT_TYPING_BURST_SIZE")
+                        .unwrap_or_else(|| "20".into())
+                        .parse()
+                        .expect("Invalid RATE_LIMIT_TYPING_BURST_SIZE"),
+                    auth_attempts_per_min: non_empty_env("RATE_LIMIT_AUTH_ATTEMPTS_PER_MIN")
+                        .unwrap_or_else(|| "10".into())
+                        .parse()
+                        .expect("Invalid RATE_LIMIT_AUTH_ATTEMPTS_PER_MIN"),
+                },
+                max_message_bytes: non_empty_env("SECURITY_MAX_MESSAGE_BYTES")
+                    .unwrap_or_else(|| "16384".into())
+                    .parse()
+                    .expect("Invalid SECURITY_MAX_MESSAGE_BYTES"),
+                max_frame_bytes: non_empty_env("SECURITY_MAX_FRAME_BYTES")
+                    .unwrap_or_else(|| "131072".into())
+                    .parse()
+                    .expect("Invalid SECURITY_MAX_FRAME_BYTES"),
+                max_rooms_per_conn: non_empty_env("SECURITY_MAX_ROOMS_PER_CONN")
+                    .unwrap_or_else(|| "64".into())
+                    .parse()
+                    .expect("Invalid SECURITY_MAX_ROOMS_PER_CONN"),
+                max_presence_watches_per_conn: non_empty_env(
+                    "SECURITY_MAX_PRESENCE_WATCHES_PER_CONN",
+                )
+                .unwrap_or_else(|| "256".into())
+                .parse()
+                .expect("Invalid SECURITY_MAX_PRESENCE_WATCHES_PER_CONN"),
             },
         }
     }

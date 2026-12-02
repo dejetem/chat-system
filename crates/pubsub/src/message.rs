@@ -55,6 +55,18 @@ pub enum PubSubEnvelope {
         target_node_id: Option<String>,
         is_typing: bool,
     },
+    /// Cross-node moderation/security enforcement targeted at active sessions of `target_username` on `target_node_id`.
+    AdminControl {
+        origin_node_id: String,
+        target_node_id: String,
+        actor_username: String,
+        target_username: String,
+        /// `Some(room_id)` kicks `target_username` from that room; `None` force-disconnects all sessions (ban).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kick_room_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 impl PubSubEnvelope {
@@ -64,7 +76,8 @@ impl PubSubEnvelope {
             PubSubEnvelope::RoomBroadcast { origin_node_id, .. }
             | PubSubEnvelope::DirectMessage { origin_node_id, .. }
             | PubSubEnvelope::PresenceUpdate { origin_node_id, .. }
-            | PubSubEnvelope::TypingIndicator { origin_node_id, .. } => origin_node_id,
+            | PubSubEnvelope::TypingIndicator { origin_node_id, .. }
+            | PubSubEnvelope::AdminControl { origin_node_id, .. } => origin_node_id,
         }
     }
 
@@ -144,6 +157,33 @@ mod tests {
         assert_eq!(
             PubSubEnvelope::decode_json(&dm_typing.encode_json().unwrap()).unwrap(),
             dm_typing
+        );
+
+        let admin_kick = PubSubEnvelope::AdminControl {
+            origin_node_id: "node-1".to_string(),
+            target_node_id: "node-2".to_string(),
+            actor_username: "mod_alice".to_string(),
+            target_username: "bob".to_string(),
+            kick_room_id: Some(42),
+            reason: None,
+        };
+        assert_eq!(
+            PubSubEnvelope::decode_json(&admin_kick.encode_json().unwrap()).unwrap(),
+            admin_kick
+        );
+        assert_eq!(admin_kick.origin_node_id(), "node-1");
+
+        let admin_ban = PubSubEnvelope::AdminControl {
+            origin_node_id: "node-1".to_string(),
+            target_node_id: "node-2".to_string(),
+            actor_username: "admin".to_string(),
+            target_username: "bob".to_string(),
+            kick_room_id: None,
+            reason: Some("account banned: spam".to_string()),
+        };
+        assert_eq!(
+            PubSubEnvelope::decode_json(&admin_ban.encode_json().unwrap()).unwrap(),
+            admin_ban
         );
 
         let status = PresenceStatus {

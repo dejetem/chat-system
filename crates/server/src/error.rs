@@ -12,8 +12,14 @@ pub const ERR_FORBIDDEN: u16 = 403;
 /// Wire error code when a target resource or recipient user is not found or offline.
 pub const ERR_NOT_FOUND: u16 = 404;
 
+/// Wire error code when a message or payload exceeds configured security size bounds.
+pub const ERR_PAYLOAD_TOO_LARGE: u16 = 413;
+
 /// Wire error code when a frame violates the binary protocol specification.
 pub const ERR_PROTOCOL_ERROR: u16 = 422;
+
+/// Wire error code when a client exceeds configured per-connection rate limits.
+pub const ERR_TOO_MANY_REQUESTS: u16 = 429;
 
 /// Wire error code when an internal server or persistence operation fails.
 pub const ERR_INTERNAL_ERROR: u16 = 500;

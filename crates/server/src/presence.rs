@@ -130,6 +130,12 @@ impl PresenceManager {
         targets
     }
 
+    /// Returns the number of target usernames currently watched by `conn_id`.
+    pub fn connection_target_count(&self, conn_id: ConnectionId) -> usize {
+        let state = self.inner.read().expect("presence manager lock poisoned");
+        state.subscriptions.get(&conn_id).map_or(0, HashSet::len)
+    }
+
     /// Pushes a [`Message::PresenceUpdate`] frame to every local watcher of `username`,
     /// without holding locks across `.await`.
     pub async fn broadcast_update(

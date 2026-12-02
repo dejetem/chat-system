@@ -628,9 +628,12 @@ impl PubSubBackend for RedisPubSub {
         envelope: &PubSubEnvelope,
     ) -> Result<usize, PubSubError> {
         self.ensure_open()?;
-        if !matches!(envelope, PubSubEnvelope::DirectMessage { .. }) {
+        if !matches!(
+            envelope,
+            PubSubEnvelope::DirectMessage { .. } | PubSubEnvelope::AdminControl { .. }
+        ) {
             return Err(PubSubError::Validation(
-                "publish_direct requires DirectMessage envelope".to_string(),
+                "publish_direct requires DirectMessage or AdminControl envelope".to_string(),
             ));
         }
         let channel = self.keyspace.node_channel(target_node_id)?;

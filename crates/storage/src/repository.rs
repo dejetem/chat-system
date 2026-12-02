@@ -2,7 +2,8 @@ use async_trait::async_trait;
 
 use crate::error::StorageError;
 use crate::models::{
-    NewPrivateMessage, NewRoomMessage, PersistOutcome, StoredMessage, StoredRoom, StoredUser,
+    NewAuditLog, NewPrivateMessage, NewRoomMessage, PersistOutcome, StoredAuditLog, StoredMessage,
+    StoredRoom, StoredUser,
 };
 
 /// Durable persistence contract for users, rooms, encrypted message history, and offline queues.
@@ -13,6 +14,35 @@ use crate::models::{
 pub trait ChatStorage: Send + Sync {
     /// Creates or updates a user's metadata record (username + role).
     async fn upsert_user(&self, username: &str, role: &str) -> Result<StoredUser, StorageError>;
+
+    /// Ensures a user record exists on login with `default_role` when absent, preserving any
+    /// existing authoritative role and ban status already stored in the database.
+    async fn ensure_user_on_login(
+        &self,
+        username: &str,
+        default_role: &str,
+    ) -> Result<StoredUser, StorageError>;
+
+    /// Updates an existing user's authoritative RBAC role, returning `NotFound` if absent.
+    async fn update_user_role(
+        &self,
+        username: &str,
+        role: &str,
+    ) -> Result<StoredUser, StorageError>;
+
+    /// Updates an existing user's ban status and optional reason (clears reason when unbanned).
+    async fn set_user_banned(
+        &self,
+        username: &str,
+        banned: bool,
+        reason: Option<&str>,
+    ) -> Result<StoredUser, StorageError>;
+
+    /// Persists a structured security or administration audit log entry.
+    async fn record_audit_log(&self, entry: NewAuditLog) -> Result<StoredAuditLog, StorageError>;
+
+    /// Fetches up to `limit` of the most recent audit log entries in ascending order.
+    async fn list_audit_logs(&self, limit: usize) -> Result<Vec<StoredAuditLog>, StorageError>;
 
     /// Updates a user's public E2EE key bundle.
     async fn set_user_public_key(

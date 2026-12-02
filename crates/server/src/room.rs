@@ -163,6 +163,12 @@ impl RoomManager {
         rooms
     }
 
+    /// Returns the number of rooms `conn_id` is currently subscribed to.
+    pub fn connection_room_count(&self, conn_id: ConnectionId) -> usize {
+        let state = self.inner.read().expect("room manager lock poisoned");
+        state.subscriptions.get(&conn_id).map_or(0, HashSet::len)
+    }
+
     /// Fans out `frame` to every subscriber in `room_id` except `exclude`, without holding locks across `.await`.
     pub async fn broadcast(
         &self,

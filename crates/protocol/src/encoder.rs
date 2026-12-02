@@ -8,7 +8,10 @@ pub struct Encoder;
 
 impl Encoder {
     pub fn encode(frame: &Frame) -> Result<Vec<u8>, ProtocolError> {
-        // 1. Encode payload
+        // 1. Verify individual field lengths fit inside u16 string prefixes before encoding.
+        frame.message.validate_bounds()?;
+
+        // 2. Encode payload
         let mut payload = Vec::new();
         frame.message.encode(&mut payload);
 

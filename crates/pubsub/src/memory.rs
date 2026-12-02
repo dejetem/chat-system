@@ -431,9 +431,12 @@ impl PubSubBackend for InMemoryPubSub {
         envelope: &PubSubEnvelope,
     ) -> Result<usize, PubSubError> {
         self.ensure_open()?;
-        if !matches!(envelope, PubSubEnvelope::DirectMessage { .. }) {
+        if !matches!(
+            envelope,
+            PubSubEnvelope::DirectMessage { .. } | PubSubEnvelope::AdminControl { .. }
+        ) {
             return Err(PubSubError::Validation(
-                "publish_direct requires DirectMessage envelope".to_string(),
+                "publish_direct requires DirectMessage or AdminControl envelope".to_string(),
             ));
         }
         let target_clean = validate_segment(target_node_id, "target_node_id")?;

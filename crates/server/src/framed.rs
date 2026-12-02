@@ -14,18 +14,30 @@ const SHRINK_THRESHOLD_CAPACITY: usize = 64 * 1024;
 pub struct FrameReader<R> {
     reader: BufReader<R>,
     frame_buf: Vec<u8>,
+    max_frame_size: usize,
 }
 
 impl<R> FrameReader<R>
 where
     R: AsyncRead + Unpin,
 {
-    /// Creates a new buffered [`FrameReader`] over `reader`.
+    /// Creates a new buffered [`FrameReader`] over `reader` with default [`MAX_FRAME_SIZE`].
     pub fn new(reader: R) -> Self {
+        Self::with_max_frame_size(reader, MAX_FRAME_SIZE)
+    }
+
+    /// Creates a new buffered [`FrameReader`] enforcing `max_frame_size` (clamped to `1..=MAX_FRAME_SIZE`).
+    pub fn with_max_frame_size(reader: R, max_frame_size: usize) -> Self {
         Self {
             reader: BufReader::with_capacity(READER_BUFFER_CAPACITY, reader),
             frame_buf: Vec::with_capacity(READER_BUFFER_CAPACITY),
+            max_frame_size: max_frame_size.clamp(1, MAX_FRAME_SIZE),
         }
+    }
+
+    /// Updates the maximum permitted payload length for subsequent frames.
+    pub fn set_max_frame_size(&mut self, max_frame_size: usize) {
+        self.max_frame_size = max_frame_size.clamp(1, MAX_FRAME_SIZE);
     }
 
     /// Reads and decodes the next [`Frame`], returning `Ok(None)` on a clean EOF at a frame boundary.
@@ -55,7 +67,7 @@ where
         MessageType::try_from(header[3])?;
 
         let payload_len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
-        if payload_len > MAX_FRAME_SIZE {
+        if payload_len > self.max_frame_size {
             return Err(ConnectionError::Protocol(ProtocolError::FrameTooLarge));
         }
 
@@ -260,6 +272,27 @@ mod tests {
         header[3] = MessageType::RoomMessage as u8;
         let too_large = (MAX_FRAME_SIZE as u32) + 1;
         header[4..8].copy_from_slice(&too_large.to_be_bytes());
+
+        client.write_all(&header).await.unwrap();
+        client.flush().await.unwrap();
+
+        let err = reader.read_frame().await.unwrap_err();
+        assert!(matches!(
+            err,
+            ConnectionError::Protocol(ProtocolError::FrameTooLarge)
+        ));
+    }
+
+    #[tokio::test]
+    async fn custom_max_frame_size_rejects_oversized_payload_immediately() {
+        let (mut client, server) = duplex(128);
+        let mut reader = FrameReader::with_max_frame_size(server, 64);
+
+        let mut header = [0u8; HEADER_SIZE];
+        header[0..2].copy_from_slice(&MAGIC.to_be_bytes());
+        header[2] = Version::V1.as_u8();
+        header[3] = MessageType::RoomMessage as u8;
+        header[4..8].copy_from_slice(&65u32.to_be_bytes());
 
         client.write_all(&header).await.unwrap();
         client.flush().await.unwrap();
