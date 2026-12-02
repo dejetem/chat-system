@@ -34,9 +34,84 @@ pub enum Message {
     PresenceSubscribe(PresenceSubscribePayload),
 
     TypingIndicator(TypingIndicatorPayload),
+
+    AdminAction(AdminActionPayload),
+}
+
+fn check_string_len(value: &str) -> Result<(), ProtocolError> {
+    if value.len() > crate::constants::MAX_STRING_LEN {
+        return Err(ProtocolError::FrameTooLarge);
+    }
+    Ok(())
 }
 
 impl Message {
+    /// Verifies that every variable-length string field fits within `MAX_STRING_LEN` (`u16::MAX`) bytes.
+    pub fn validate_bounds(&self) -> Result<(), ProtocolError> {
+        match self {
+            Message::Ping(_)
+            | Message::Pong(_)
+            | Message::AuthOk(_)
+            | Message::AuthFailed(_)
+            | Message::JoinRoom(_)
+            | Message::LeaveRoom(_)
+            | Message::Ack(_) => Ok(()),
+            Message::Auth(payload) => {
+                check_string_len(&payload.username)?;
+                check_string_len(&payload.token)
+            }
+            Message::RoomMessage(payload) => {
+                check_string_len(&payload.message)?;
+                if let Some(cid) = &payload.client_msg_id {
+                    check_string_len(cid)?;
+                }
+                Ok(())
+            }
+            Message::PrivateMessage(payload) => {
+                check_string_len(&payload.recipient)?;
+                check_string_len(&payload.message)?;
+                if let Some(cid) = &payload.client_msg_id {
+                    check_string_len(cid)?;
+                }
+                Ok(())
+            }
+            Message::Error(payload) => check_string_len(&payload.message),
+            Message::PresenceUpdate(payload) => {
+                check_string_len(&payload.username)?;
+                check_string_len(&payload.node_id)
+            }
+            Message::PresenceQuery(payload) => check_string_len(&payload.username),
+            Message::PresenceSubscribe(payload) => check_string_len(&payload.username),
+            Message::TypingIndicator(payload) => {
+                check_string_len(&payload.username)?;
+                if let TypingTarget::Direct(recipient) = &payload.target {
+                    check_string_len(recipient)?;
+                }
+                Ok(())
+            }
+            Message::AdminAction(payload) => match &payload.command {
+                AdminCommand::KickFromRoom {
+                    target_username, ..
+                } => check_string_len(target_username),
+                AdminCommand::SetUserRole {
+                    target_username,
+                    role,
+                } => {
+                    check_string_len(target_username)?;
+                    check_string_len(role)
+                }
+                AdminCommand::BanUser {
+                    target_username,
+                    reason,
+                } => {
+                    check_string_len(target_username)?;
+                    check_string_len(reason)
+                }
+                AdminCommand::UnbanUser { target_username } => check_string_len(target_username),
+            },
+        }
+    }
+
     pub fn message_type(&self) -> MessageType {
         match self {
             Message::Ping(_) => PingPayload::TYPE,
@@ -68,6 +143,8 @@ impl Message {
             Message::PresenceSubscribe(_) => PresenceSubscribePayload::TYPE,
 
             Message::TypingIndicator(_) => TypingIndicatorPayload::TYPE,
+
+            Message::AdminAction(_) => AdminActionPayload::TYPE,
         }
     }
 
@@ -102,6 +179,8 @@ impl Message {
             Message::PresenceSubscribe(payload) => payload.encode(buffer),
 
             Message::TypingIndicator(payload) => payload.encode(buffer),
+
+            Message::AdminAction(payload) => payload.encode(buffer),
         }
     }
 
@@ -147,6 +226,10 @@ impl Message {
             MessageType::TypingIndicator => Ok(Message::TypingIndicator(
                 TypingIndicatorPayload::decode(cursor)?,
             )),
+
+            MessageType::AdminAction => {
+                Ok(Message::AdminAction(AdminActionPayload::decode(cursor)?))
+            }
         }
     }
 }

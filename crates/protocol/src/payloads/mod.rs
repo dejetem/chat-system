@@ -1,4 +1,5 @@
 pub mod ack;
+pub mod admin_action;
 pub mod auth;
 pub mod auth_failed;
 pub mod auth_ok;
@@ -15,6 +16,7 @@ pub mod room_message;
 pub mod typing_indicator;
 
 pub use ack::*;
+pub use admin_action::*;
 pub use auth::*;
 pub use auth_failed::*;
 pub use auth_ok::*;
