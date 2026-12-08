@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use auth::{Claims, JwtAuthenticator, Role};
-use cluster::{ClusterEvent, ClusterMembership, InMemoryClusterHub, NodeInfo};
+use cluster::{ClusterEvent, ClusterMembership, InMemoryClusterHub, NodeInfo, RoomPartitioner};
 use config::{RateLimitConfig, ReliabilityConfig, SecurityConfig, ServerConfig};
 use protocol::{
     AckPayload, AdminActionPayload, AdminCommand, AuthFailedPayload, AuthOkPayload, AuthPayload,
@@ -21,7 +21,7 @@ use rustls_pki_types::pem::PemObject;
 use server::{
     ERR_FORBIDDEN, ERR_NOT_FOUND, ERR_PAYLOAD_TOO_LARGE, ERR_PROTOCOL_ERROR, ERR_TOO_MANY_REQUESTS,
     ERR_UNAUTHORIZED, FrameReader, FrameWriter, RoomManager, Server, SessionRegistry,
-    TlsAcceptorConfig,
+    TlsAcceptorConfig, encode_proxy_v2_header,
 };
 use storage::{ChatStorage, InMemoryStorage};
 use tokio::io::AsyncWriteExt;
@@ -34,6 +34,7 @@ struct TestServer {
     auth: Arc<JwtAuthenticator>,
     room_manager: RoomManager,
     session_registry: SessionRegistry,
+    room_partitioner: RoomPartitioner,
     active_connections: Arc<AtomicUsize>,
     shutdown_tx: oneshot::Sender<()>,
     server_handle: tokio::task::JoinHandle<anyhow::Result<()>>,
@@ -214,6 +215,7 @@ async fn spawn_test_server_full(
     let addr = listener.local_addr().unwrap();
     let room_manager = server.room_manager().clone();
     let session_registry = server.session_registry().clone();
+    let room_partitioner = server.room_partitioner().clone();
     let active_connections = server.active_connections_counter();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
@@ -230,6 +232,7 @@ async fn spawn_test_server_full(
         auth,
         room_manager,
         session_registry,
+        room_partitioner,
         active_connections,
         shutdown_tx,
         server_handle,
@@ -2767,4 +2770,315 @@ async fn tcp_cross_node_kick_and_ban_enforce_across_nodes() {
     node_b.shutdown_tx.send(()).unwrap();
     node_a.server_handle.await.unwrap().unwrap();
     node_b.server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tcp_horizontal_scaling_three_nodes_partitioning_and_failover() {
+    let storage = Arc::new(InMemoryStorage::new());
+    let pubsub_hub = InMemoryPubSubHub::default();
+    let pubsub1 = Arc::new(pubsub_hub.node("node-1"));
+    let pubsub2 = Arc::new(pubsub_hub.node("node-2"));
+    let pubsub3 = Arc::new(pubsub_hub.node("node-3"));
+
+    let cluster_hub = InMemoryClusterHub::default();
+    let cluster1 = Arc::new(
+        cluster_hub
+            .register_node(
+                NodeInfo::new("node-1".to_string(), "eu-west-1".to_string(), 0)
+                    .with_advertise_addr("chat-node-1:8080"),
+                Duration::from_millis(50),
+                Duration::from_millis(250),
+            )
+            .unwrap(),
+    );
+    let cluster2 = Arc::new(
+        cluster_hub
+            .register_node(
+                NodeInfo::new("node-2".to_string(), "eu-west-1".to_string(), 0)
+                    .with_advertise_addr("chat-node-2:8080"),
+                Duration::from_millis(50),
+                Duration::from_millis(250),
+            )
+            .unwrap(),
+    );
+    let cluster3 = Arc::new(
+        cluster_hub
+            .register_node(
+                NodeInfo::new("node-3".to_string(), "eu-west-1".to_string(), 0)
+                    .with_advertise_addr("chat-node-3:8080"),
+                Duration::from_millis(50),
+                Duration::from_millis(250),
+            )
+            .unwrap(),
+    );
+
+    let node1 = spawn_cluster_node_with_membership(
+        "node-1",
+        storage.clone() as Arc<dyn ChatStorage>,
+        pubsub1.clone() as Arc<dyn PubSubBackend>,
+        cluster1.clone() as Arc<dyn ClusterMembership>,
+    )
+    .await;
+    let node2 = spawn_cluster_node_with_membership(
+        "node-2",
+        storage.clone() as Arc<dyn ChatStorage>,
+        pubsub2.clone() as Arc<dyn PubSubBackend>,
+        cluster2.clone() as Arc<dyn ClusterMembership>,
+    )
+    .await;
+    let node3 = spawn_cluster_node_with_membership(
+        "node-3",
+        storage.clone() as Arc<dyn ChatStorage>,
+        pubsub3.clone() as Arc<dyn PubSubBackend>,
+        cluster3.clone() as Arc<dyn ClusterMembership>,
+    )
+    .await;
+
+    // Wait for all 3 stateless nodes to converge on the identical 3-node consistent hash ring.
+    let expected_three = vec![
+        "node-1".to_string(),
+        "node-2".to_string(),
+        "node-3".to_string(),
+    ];
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if node1.room_partitioner.active_nodes() == expected_three
+                && node2.room_partitioner.active_nodes() == expected_three
+                && node3.room_partitioner.active_nodes() == expected_three
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for 3-node consistent hash ring convergence");
+
+    let mut observed_owners = std::collections::BTreeSet::new();
+    for room_id in 1..=50u64 {
+        let o1 = node1.room_partitioner.owner_for_room(room_id).unwrap();
+        let o2 = node2.room_partitioner.owner_for_room(room_id).unwrap();
+        let o3 = node3.room_partitioner.owner_for_room(room_id).unwrap();
+        assert_eq!(o1, o2);
+        assert_eq!(o2, o3);
+        observed_owners.insert(o1);
+    }
+    assert_eq!(observed_owners.len(), 3);
+
+    // Connect 3 clients distributed across all 3 stateless nodes (simulating L4 load balancing).
+    let (mut alice_r, mut alice_w) =
+        connect_authenticated_client(node1.addr, &node1.auth, "alice").await;
+    let (mut bob_r, mut bob_w) = connect_authenticated_client(node2.addr, &node2.auth, "bob").await;
+    let (mut carol_r, mut carol_w) =
+        connect_authenticated_client(node3.addr, &node3.auth, "carol").await;
+
+    for (r, w) in [
+        (&mut alice_r, &mut alice_w),
+        (&mut bob_r, &mut bob_w),
+        (&mut carol_r, &mut carol_w),
+    ] {
+        w.write_frame(&Frame::new(Message::JoinRoom(JoinRoomPayload {
+            room_id: 100,
+        })))
+        .await
+        .unwrap();
+        assert_eq!(
+            r.read_frame().await.unwrap().unwrap().message,
+            Message::Ack(AckPayload { message_id: 100 })
+        );
+    }
+
+    alice_w
+        .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+            100,
+            "hello-3-node-cluster",
+        ))))
+        .await
+        .unwrap();
+    let msg1_id = match alice_r.read_frame().await.unwrap().unwrap().message {
+        Message::Ack(ack) => ack.message_id,
+        other => panic!("expected Ack, got {other:?}"),
+    };
+    let expected1 = Message::RoomMessage(
+        RoomMessagePayload::new(100, "hello-3-node-cluster").with_message_id(msg1_id),
+    );
+    assert_eq!(
+        bob_r.read_frame().await.unwrap().unwrap().message,
+        expected1
+    );
+    assert_eq!(
+        carol_r.read_frame().await.unwrap().unwrap().message,
+        expected1
+    );
+
+    // Gracefully scale down node-3 and verify node-1 & node-2 reconcile the ring and keep serving.
+    drop((carol_w, carol_r));
+    wait_for_zero_connections(&node3.active_connections).await;
+    node3.shutdown_tx.send(()).unwrap();
+    node3.server_handle.await.unwrap().unwrap();
+
+    let expected_two = vec!["node-1".to_string(), "node-2".to_string()];
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if node1.room_partitioner.active_nodes() == expected_two
+                && node2.room_partitioner.active_nodes() == expected_two
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for 2-node ring convergence after scale-in");
+
+    for room_id in 1..=50u64 {
+        let o1 = node1.room_partitioner.owner_for_room(room_id).unwrap();
+        let o2 = node2.room_partitioner.owner_for_room(room_id).unwrap();
+        assert_eq!(o1, o2);
+        assert_ne!(o1, "node-3");
+    }
+
+    bob_w
+        .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+            100,
+            "still-healthy-after-scale-in",
+        ))))
+        .await
+        .unwrap();
+    let msg2_id = match bob_r.read_frame().await.unwrap().unwrap().message {
+        Message::Ack(ack) => ack.message_id,
+        other => panic!("expected Ack, got {other:?}"),
+    };
+    assert_eq!(
+        alice_r.read_frame().await.unwrap().unwrap().message,
+        Message::RoomMessage(
+            RoomMessagePayload::new(100, "still-healthy-after-scale-in").with_message_id(msg2_id),
+        )
+    );
+
+    drop((alice_w, alice_r, bob_w, bob_r));
+    wait_for_zero_connections(&node1.active_connections).await;
+    wait_for_zero_connections(&node2.active_connections).await;
+
+    node1.shutdown_tx.send(()).unwrap();
+    node2.shutdown_tx.send(()).unwrap();
+    node1.server_handle.await.unwrap().unwrap();
+    node2.server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tcp_proxy_protocol_v2_isolates_per_client_ip_rate_limits_behind_lb() {
+    let storage = Arc::new(InMemoryStorage::new());
+    let security = SecurityConfig {
+        trust_proxy_protocol: true,
+        rate_limit: RateLimitConfig {
+            auth_attempts_per_min: 1,
+            ..RateLimitConfig::default()
+        },
+        ..SecurityConfig::default()
+    };
+
+    let TestServer {
+        addr,
+        auth,
+        active_connections,
+        shutdown_tx,
+        server_handle,
+        ..
+    } = spawn_test_server_with_security(Arc::clone(&storage) as Arc<dyn ChatStorage>, security)
+        .await;
+
+    // Bare TCP health probe (connect + immediate EOF) closes cleanly without writing audit spam.
+    let probe = TcpStream::connect(addr).await.unwrap();
+    drop(probe);
+
+    let dst = addr;
+    let client_a_1: SocketAddr = "203.0.113.10:50001".parse().unwrap();
+    let client_a_2: SocketAddr = "203.0.113.10:50002".parse().unwrap();
+    let client_b: SocketAddr = "203.0.113.20:50003".parse().unwrap();
+
+    // Client A attempt 1 (bad JWT) -> AuthFailed, consumes Client A's 1/min IP auth token.
+    {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(&encode_proxy_v2_header(client_a_1, dst))
+            .await
+            .unwrap();
+        let (r, w) = stream.into_split();
+        let mut reader = FrameReader::new(r);
+        let mut writer = FrameWriter::new(w);
+        writer
+            .write_frame(&Frame::new(Message::Auth(AuthPayload {
+                username: "attacker".to_string(),
+                token: "bad.jwt".to_string(),
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.read_frame().await.unwrap().unwrap().message,
+            Message::AuthFailed(AuthFailedPayload)
+        );
+        assert_eq!(reader.read_frame().await.unwrap(), None);
+    }
+
+    // Client A attempt 2 (reconnect from same real IP 203.0.113.10) -> 429 Too Many Requests.
+    {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(&encode_proxy_v2_header(client_a_2, dst))
+            .await
+            .unwrap();
+        let (r, w) = stream.into_split();
+        let mut reader = FrameReader::new(r);
+        let mut writer = FrameWriter::new(w);
+        writer
+            .write_frame(&Frame::new(Message::Auth(AuthPayload {
+                username: "attacker".to_string(),
+                token: "bad.jwt".to_string(),
+            })))
+            .await
+            .unwrap();
+        match reader.read_frame().await.unwrap().unwrap().message {
+            Message::Error(err) => assert_eq!(err.code, ERR_TOO_MANY_REQUESTS),
+            other => panic!("expected 429 for rate-limited Client A, got {other:?}"),
+        }
+        assert_eq!(reader.read_frame().await.unwrap(), None);
+    }
+
+    // Client B (different real IP 203.0.113.20 behind the same LB) authenticates cleanly -> AuthOk!
+    {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(&encode_proxy_v2_header(client_b, dst))
+            .await
+            .unwrap();
+        let (r, w) = stream.into_split();
+        let mut reader = FrameReader::new(r);
+        let mut writer = FrameWriter::new(w);
+        let token = auth
+            .issue_token("bob", Role::User, Duration::from_secs(60))
+            .unwrap();
+        writer
+            .write_frame(&Frame::new(Message::Auth(AuthPayload {
+                username: "bob".to_string(),
+                token,
+            })))
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.read_frame().await.unwrap().unwrap().message,
+            Message::AuthOk(AuthOkPayload)
+        );
+    }
+
+    let audits = storage.list_audit_logs(20).await.unwrap();
+    assert!(
+        !audits
+            .iter()
+            .any(|entry| entry.event_type == "proxy_protocol_failed")
+    );
+
+    wait_for_zero_connections(&active_connections).await;
+    shutdown_tx.send(()).unwrap();
+    server_handle.await.unwrap().unwrap();
 }

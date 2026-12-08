@@ -17,15 +17,22 @@ async fn main() -> Result<()> {
         .compact()
         .init();
 
-    // Load configuration
+    // Load and validate configuration
     let config = Config::from_env();
+    config
+        .cluster
+        .validate()
+        .map_err(|msg| anyhow::anyhow!("invalid cluster configuration: {msg}"))?;
 
     // Create this chat node
-    let node = NodeInfo::new(
+    let mut node = NodeInfo::new(
         config.cluster.node_id.clone(),
         config.cluster.region.clone(),
         config.server.port,
     );
+    if let Some(advertise_addr) = config.cluster.advertise_addr.clone() {
+        node = node.with_advertise_addr(advertise_addr);
+    }
 
     tracing::info!("Node: {:?}", node);
 
@@ -108,6 +115,7 @@ async fn main() -> Result<()> {
         .with_storage(Arc::new(pg_storage))
         .with_pubsub(Arc::new(redis_pubsub))
         .with_cluster(Arc::new(cluster_membership))
+        .with_virtual_nodes(config.cluster.virtual_nodes)
         .with_reliability_config(config.reliability.clone())
         .with_security_config(config.security.clone())
         .with_room_history_limit(config.database.room_history_limit)

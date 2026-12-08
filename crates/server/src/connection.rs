@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use auth::{AuthenticatedUser, Authenticator, Role};
+use cluster::RoomPartitioner;
 use config::{ReliabilityConfig, SecurityConfig};
 use protocol::{
     AckPayload, AdminCommand, AuthFailedPayload, AuthOkPayload, ErrorPayload, Frame, Message,
@@ -150,6 +151,7 @@ pub struct Connection<R, W> {
     room_manager: RoomManager,
     session_registry: SessionRegistry,
     presence_manager: PresenceManager,
+    room_partitioner: Option<RoomPartitioner>,
     delivery_tracker: DeliveryTracker,
     idempotency_store: IdempotencyStore,
     security_config: SecurityConfig,
@@ -211,6 +213,7 @@ where
             room_manager,
             session_registry,
             presence_manager: PresenceManager::new(),
+            room_partitioner: None,
             delivery_tracker: DeliveryTracker::default(),
             idempotency_store: IdempotencyStore::default(),
             security_config,
@@ -234,6 +237,12 @@ where
     /// Attaches a shared [`PresenceManager`] for tracking presence subscriptions on this node.
     pub fn with_presence_manager(mut self, presence_manager: PresenceManager) -> Self {
         self.presence_manager = presence_manager;
+        self
+    }
+
+    /// Attaches a shared membership-synced [`RoomPartitioner`] for room-affinity diagnostics.
+    pub fn with_room_partitioner(mut self, room_partitioner: RoomPartitioner) -> Self {
+        self.room_partitioner = Some(room_partitioner);
         self
     }
 
@@ -1050,10 +1059,20 @@ where
                     self.send_pubsub_error("subscribe_room", err).await?;
                     return Ok(true);
                 }
+                let room_owner = self
+                    .room_partitioner
+                    .as_ref()
+                    .and_then(|p| p.owner_for_room(payload.room_id));
+                let is_local_owner = self
+                    .room_partitioner
+                    .as_ref()
+                    .is_some_and(|p| p.is_local_room_owner(payload.room_id));
                 tracing::debug!(
                     connection_id = %self.id,
                     room_id = payload.room_id,
                     history_count = history.len(),
+                    room_owner = ?room_owner,
+                    is_local_owner,
                     "joined room"
                 );
                 self.send_message(Message::Ack(AckPayload {

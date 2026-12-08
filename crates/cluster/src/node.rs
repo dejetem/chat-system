@@ -11,6 +11,8 @@ pub struct NodeInfo {
     pub node_id: String,
     pub region: String,
     pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advertise_addr: Option<String>,
     pub started_at: u64,
     #[serde(default)]
     pub last_heartbeat: u64,
@@ -26,10 +28,17 @@ impl NodeInfo {
             node_id,
             region,
             port,
+            advertise_addr: None,
             started_at: now,
             last_heartbeat: now,
             active_connections: 0,
         }
+    }
+
+    /// Sets `advertise_addr` (e.g. `chat-node-1:8080`) for load balancers and peer routing.
+    pub fn with_advertise_addr(mut self, advertise_addr: impl Into<String>) -> Self {
+        self.advertise_addr = Some(advertise_addr.into());
+        self
     }
 
     /// Sets `active_connections` and returns the updated [`NodeInfo`].
@@ -43,10 +52,17 @@ impl NodeInfo {
         self.last_heartbeat = current_unix_timestamp();
     }
 
-    /// Validates that `node_id` and `region` are non-empty and free of control characters.
+    /// Validates that `node_id`, `region`, and optional `advertise_addr` are valid.
     pub fn validate(&self) -> Result<(), ClusterError> {
         validate_segment(&self.node_id, "node_id")?;
         validate_segment(&self.region, "region")?;
+        if let Some(addr) = &self.advertise_addr
+            && (addr.trim().is_empty() || addr.chars().any(char::is_control))
+        {
+            return Err(ClusterError::Validation(
+                "advertise_addr must be non-empty and free of control characters".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -92,19 +108,22 @@ mod tests {
     #[test]
     fn node_info_json_round_trip_and_validation() {
         let node = NodeInfo::new("node-1".to_string(), "eu-west-1".to_string(), 8080)
+            .with_advertise_addr("chat-node-1:8080")
             .with_active_connections(42);
         assert_eq!(node.last_heartbeat, node.started_at);
+        assert_eq!(node.advertise_addr.as_deref(), Some("chat-node-1:8080"));
 
         let raw = node.encode_json().unwrap();
         let decoded = NodeInfo::decode_json(&raw).unwrap();
         assert_eq!(decoded, node);
 
-        // Older/minimal JSON missing optional heartbeat and connection fields still decodes cleanly.
+        // Older/minimal JSON missing optional heartbeat, advertise_addr, and connection fields still decodes cleanly.
         let legacy_json =
             r#"{"node_id":"node-2","region":"us-east-1","port":9090,"started_at":1700000000}"#;
         let legacy = NodeInfo::decode_json(legacy_json).unwrap();
         assert_eq!(legacy.last_heartbeat, 1_700_000_000);
         assert_eq!(legacy.active_connections, 0);
+        assert_eq!(legacy.advertise_addr, None);
 
         let invalid_empty = NodeInfo::new("   ".to_string(), "local".to_string(), 8080);
         assert!(invalid_empty.validate().is_err());
@@ -112,5 +131,9 @@ mod tests {
 
         let invalid_region = NodeInfo::new("node-3".to_string(), "local\n".to_string(), 8080);
         assert!(invalid_region.validate().is_err());
+
+        let invalid_addr = NodeInfo::new("node-4".to_string(), "local".to_string(), 8080)
+            .with_advertise_addr("bad\naddr");
+        assert!(invalid_addr.validate().is_err());
     }
 }

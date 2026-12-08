@@ -87,6 +87,11 @@ impl Config {
                     .unwrap_or_else(|| "15".into())
                     .parse()
                     .expect("Invalid CLUSTER_NODE_TTL_SECS"),
+                advertise_addr: non_empty_env("CLUSTER_ADVERTISE_ADDR"),
+                virtual_nodes: non_empty_env("CLUSTER_VIRTUAL_NODES")
+                    .unwrap_or_else(|| "128".into())
+                    .parse()
+                    .expect("Invalid CLUSTER_VIRTUAL_NODES"),
             },
 
             auth: AuthConfig {
@@ -183,6 +188,8 @@ impl Config {
                 .unwrap_or_else(|| "256".into())
                 .parse()
                 .expect("Invalid SECURITY_MAX_PRESENCE_WATCHES_PER_CONN"),
+                trust_proxy_protocol: parse_bool_env("SECURITY_TRUST_PROXY_PROTOCOL")
+                    .unwrap_or(false),
             },
         }
     }
