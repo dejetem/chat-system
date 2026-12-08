@@ -82,8 +82,20 @@ services:
       - SECURITY_MAX_ROOMS_PER_CONN=${SECURITY_MAX_ROOMS_PER_CONN:-64}
       - SECURITY_MAX_PRESENCE_WATCHES_PER_CONN=${SECURITY_MAX_PRESENCE_WATCHES_PER_CONN:-256}
       - SECURITY_TRUST_PROXY_PROTOCOL=${SECURITY_TRUST_PROXY_PROTOCOL:-true}
+      - OBSERVABILITY_ENABLED=${OBSERVABILITY_ENABLED:-true}
+      - OBSERVABILITY_HOST=${OBSERVABILITY_HOST:-0.0.0.0}
+      - OBSERVABILITY_PORT=${OBSERVABILITY_PORT:-9090}
+      - OBSERVABILITY_LOG_FORMAT=${OBSERVABILITY_LOG_FORMAT:-compact}
+      - OBSERVABILITY_ERROR_WINDOW_SECS=${OBSERVABILITY_ERROR_WINDOW_SECS:-60}
+      - OBSERVABILITY_ERROR_THRESHOLD_PCT=${OBSERVABILITY_ERROR_THRESHOLD_PCT:-5}
+      - OBSERVABILITY_ERROR_MIN_SAMPLES=${OBSERVABILITY_ERROR_MIN_SAMPLES:-20}
+      - OBSERVABILITY_ALERT_COOLDOWN_SECS=${OBSERVABILITY_ALERT_COOLDOWN_SECS:-60}
+      - OBSERVABILITY_ALERT_WEBHOOK_URL=${OBSERVABILITY_ALERT_WEBHOOK_URL:-}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      - OTEL_SERVICE_NAME=${OTEL_SERVICE_NAME:-chat-node}
     expose:
       - "${PORT:-8080}"
+      - "${OBSERVABILITY_PORT:-9090}"
     develop:
       watch:
         - action: rebuild
@@ -106,3 +118,15 @@ services:
     ports:
       - "${LB_PORT:-8080}:8080"
       - "${LB_STATS_PORT:-8404}:8404"
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    profiles:
+      - monitoring
+    depends_on:
+      - chat-node
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports:
+      - "${PROMETHEUS_PORT:-9091}:9090"

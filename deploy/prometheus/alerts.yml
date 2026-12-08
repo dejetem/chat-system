@@ -1,0 +1,57 @@
+groups:
+  - name: chat-system-alerts
+    rules:
+      - alert: ChatHighErrorRate
+        expr: |
+          (
+            sum(rate(chat_errors_total[5m]))
+            /
+            clamp_min(sum(rate(chat_frames_processed_total[5m])), 1)
+          ) > 0.05
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "High chat-node error rate (> 5%)"
+          description: "Cluster-wide error ratio exceeded 5% over the last 5 minutes."
+
+      - alert: ChatErrorRateSpikeAlertActive
+        expr: max(chat_error_rate_alert_active) == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "In-process error-rate spike alert active on a chat-node"
+          description: "At least one chat-node triggered its rolling-window error-rate spike threshold."
+
+      - alert: ChatAuthFailureSpike
+        expr: sum(rate(chat_auth_total{outcome="failed"}[5m])) > 5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated authentication failure rate"
+          description: "Failed JWT authentication attempts exceeded 5/s over 5 minutes."
+
+      - alert: ChatHighFrameLatencyP99
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum(rate(chat_frame_handle_duration_seconds_bucket[5m])) by (le)
+          ) > 0.1
+        for: 3m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High p99 frame handling latency (> 100ms)"
+          description: "p99 inbound binary frame handling latency exceeded 100ms."
+
+      - alert: ChatNodeNotReady
+        expr: chat_node_ready == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Chat node reporting not ready"
+          description: "Node {{ $labels.instance }} has chat_node_ready == 0 for > 1 minute."
+
