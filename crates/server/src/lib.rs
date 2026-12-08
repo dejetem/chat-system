@@ -3,6 +3,7 @@ pub mod connection;
 pub mod error;
 pub mod framed;
 pub mod presence;
+pub mod proxy_protocol;
 pub mod rate_limit;
 pub mod reliability;
 pub mod room;
@@ -21,6 +22,7 @@ pub use error::{
 };
 pub use framed::{FrameReader, FrameWriter};
 pub use presence::PresenceManager;
+pub use proxy_protocol::{encode_proxy_v2_header, read_proxy_v2_peer};
 pub use rate_limit::{ConnectionRateLimiter, IpRateLimiter, TokenBucket};
 pub use reliability::{DeliveryKind, DeliveryTracker, IdempotencyStore, RetryBatch};
 pub use room::{BroadcastOutcome, RoomId, RoomManager};

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use auth::Authenticator;
-use cluster::{ClusterMembership, NodeInfo};
+use cluster::{ClusterMembership, DEFAULT_VIRTUAL_NODES, NodeInfo, RoomPartitioner};
 use config::{ReliabilityConfig, SecurityConfig, ServerConfig};
 use protocol::{
     ErrorPayload, Frame, Message, PrivateMessagePayload, RoomMessagePayload,
@@ -23,6 +23,7 @@ use crate::audit::{AuditEvent, AuditLogger, AuditOutcome};
 use crate::connection::{Connection, ConnectionId, DEFAULT_AUTH_TIMEOUT};
 use crate::error::ERR_FORBIDDEN;
 use crate::presence::PresenceManager;
+use crate::proxy_protocol::read_proxy_v2_peer;
 use crate::rate_limit::IpRateLimiter;
 use crate::reliability::IdempotencyStore;
 use crate::room::RoomManager;
@@ -31,6 +32,7 @@ use crate::tls::TlsAcceptorConfig;
 
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct ActiveConnectionGuard(Arc<AtomicUsize>);
 
@@ -55,6 +57,7 @@ pub struct Server {
     room_manager: RoomManager,
     session_registry: SessionRegistry,
     presence_manager: PresenceManager,
+    room_partitioner: RoomPartitioner,
     reliability_config: ReliabilityConfig,
     security_config: SecurityConfig,
     ip_rate_limiter: IpRateLimiter,
@@ -76,6 +79,7 @@ impl Server {
         authenticator: Arc<dyn Authenticator>,
     ) -> Self {
         let session_registry = SessionRegistry::for_node(node.node_id.clone());
+        let room_partitioner = RoomPartitioner::new(node.node_id.clone(), DEFAULT_VIRTUAL_NODES);
         let reliability_config = ReliabilityConfig::default();
         let security_config = SecurityConfig::default();
         let ip_rate_limiter = IpRateLimiter::new(&security_config.rate_limit);
@@ -87,6 +91,7 @@ impl Server {
             room_manager: RoomManager::new(),
             session_registry,
             presence_manager: PresenceManager::new(),
+            room_partitioner,
             reliability_config,
             security_config,
             ip_rate_limiter,
@@ -171,6 +176,23 @@ impl Server {
     /// Returns a reference to the attached [`ClusterMembership`] manager, if configured.
     pub fn cluster(&self) -> Option<&Arc<dyn ClusterMembership>> {
         self.cluster.as_ref()
+    }
+
+    /// Overrides the consistent-hash virtual node count used by this server's [`RoomPartitioner`].
+    pub fn with_virtual_nodes(mut self, virtual_nodes: usize) -> Self {
+        self.room_partitioner = RoomPartitioner::new(self.node.node_id.clone(), virtual_nodes);
+        self
+    }
+
+    /// Replaces the [`RoomPartitioner`] used for deterministic room ownership and affinity routing.
+    pub fn with_room_partitioner(mut self, room_partitioner: RoomPartitioner) -> Self {
+        self.room_partitioner = room_partitioner;
+        self
+    }
+
+    /// Returns a reference to this server's live membership-synced [`RoomPartitioner`].
+    pub fn room_partitioner(&self) -> &RoomPartitioner {
+        &self.room_partitioner
     }
 
     /// Overrides the pre-authentication handshake timeout applied to accepted connections.
@@ -268,16 +290,21 @@ impl Server {
                 .register_self()
                 .await
                 .context("failed to register node in cluster membership")?;
+            if let Ok(nodes) = cluster.discover_nodes().await {
+                self.room_partitioner.sync_from_nodes(&nodes);
+            }
             tracing::info!(
                 node_id = %self.node.node_id,
                 port = local_addr.port(),
                 heartbeat_interval_ms = cluster.heartbeat_interval().as_millis(),
                 node_ttl_ms = cluster.node_ttl().as_millis(),
+                ring_nodes = self.room_partitioner.active_nodes().len(),
                 "registered node in cluster membership"
             );
             Some(tokio::spawn(run_cluster_monitor(
                 Arc::clone(cluster),
                 self.pubsub.clone(),
+                self.room_partitioner.clone(),
                 Arc::clone(&self.active_connections),
                 shutdown_tx.subscribe(),
             )))
@@ -320,18 +347,19 @@ impl Server {
                 }
                 accept_res = listener.accept() => {
                     match accept_res {
-                        Ok((stream, peer_addr)) => {
+                        Ok((mut stream, peer_addr)) => {
                             if let Err(err) = stream.set_nodelay(true) {
                                 tracing::debug!(peer = %peer_addr, error = %err, "failed to set TCP_NODELAY");
                             }
                             let conn_id = ConnectionId(next_conn_id.fetch_add(1, Ordering::Relaxed));
-                            let ctx = ConnectionSpawnContext {
+                            let mut ctx = ConnectionSpawnContext {
                                 conn_id,
                                 peer_addr,
                                 authenticator: Arc::clone(&self.authenticator),
                                 room_manager: self.room_manager.clone(),
                                 session_registry: self.session_registry.clone(),
                                 presence_manager: self.presence_manager.clone(),
+                                room_partitioner: self.room_partitioner.clone(),
                                 reliability_config: self.reliability_config.clone(),
                                 security_config: self.security_config.clone(),
                                 ip_rate_limiter: self.ip_rate_limiter.clone(),
@@ -347,8 +375,67 @@ impl Server {
 
                             tasks.spawn(async move {
                                 let _guard = guard;
+                                let audit_logger = AuditLogger::new(ctx.storage.clone());
+                                if ctx.security_config.trust_proxy_protocol {
+                                    match tokio::time::timeout(
+                                        PROXY_HEADER_TIMEOUT,
+                                        read_proxy_v2_peer(&mut stream, ctx.peer_addr),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(real_peer)) => {
+                                            ctx.peer_addr = real_peer;
+                                        }
+                                        Ok(Err(err))
+                                            if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                                        {
+                                            tracing::debug!(
+                                                connection_id = %ctx.conn_id,
+                                                peer = %ctx.peer_addr,
+                                                "peer closed before PROXY protocol header (health probe)"
+                                            );
+                                            return;
+                                        }
+                                        Ok(Err(err)) => {
+                                            tracing::warn!(
+                                                connection_id = %ctx.conn_id,
+                                                peer = %ctx.peer_addr,
+                                                error = %err,
+                                                "invalid PROXY protocol v2 header"
+                                            );
+                                            audit_logger
+                                                .log(
+                                                    AuditEvent::new(
+                                                        "proxy_protocol_failed",
+                                                        AuditOutcome::Failure,
+                                                    )
+                                                    .with_peer_addr(ctx.peer_addr.to_string())
+                                                    .with_detail(err.to_string()),
+                                                )
+                                                .await;
+                                            return;
+                                        }
+                                        Err(_) => {
+                                            tracing::warn!(
+                                                connection_id = %ctx.conn_id,
+                                                peer = %ctx.peer_addr,
+                                                "PROXY protocol v2 header timed out"
+                                            );
+                                            audit_logger
+                                                .log(
+                                                    AuditEvent::new(
+                                                        "proxy_protocol_failed",
+                                                        AuditOutcome::Failure,
+                                                    )
+                                                    .with_peer_addr(ctx.peer_addr.to_string())
+                                                    .with_detail("proxy_header_timeout"),
+                                                )
+                                                .await;
+                                            return;
+                                        }
+                                    }
+                                }
                                 if let Some(tls_acceptor) = tls {
-                                    let audit_logger = AuditLogger::new(ctx.storage.clone());
                                     let tls_res = tokio::time::timeout(
                                         tls_acceptor.handshake_timeout(),
                                         tls_acceptor.accept(stream),
@@ -356,6 +443,16 @@ impl Server {
                                     .await;
                                     let tls_stream = match tls_res {
                                         Ok(Ok(tls_stream)) => tls_stream,
+                                        Ok(Err(err))
+                                            if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                                        {
+                                            tracing::debug!(
+                                                connection_id = %ctx.conn_id,
+                                                peer = %ctx.peer_addr,
+                                                "peer closed before TLS handshake completed (health probe)"
+                                            );
+                                            return;
+                                        }
                                         Ok(Err(err)) => {
                                             tracing::warn!(
                                                 connection_id = %ctx.conn_id,
@@ -470,6 +567,7 @@ impl Server {
 async fn run_cluster_monitor(
     cluster: Arc<dyn ClusterMembership>,
     pubsub: Option<Arc<dyn PubSubBackend>>,
+    room_partitioner: RoomPartitioner,
     active_connections: Arc<AtomicUsize>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -477,7 +575,7 @@ async fn run_cluster_monitor(
         return;
     }
 
-    reap_and_cleanup(&cluster, pubsub.as_ref()).await;
+    reap_and_cleanup(&cluster, pubsub.as_ref(), &room_partitioner).await;
 
     let mut interval = tokio::time::interval(cluster.heartbeat_interval());
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -501,7 +599,7 @@ async fn run_cluster_monitor(
                         "cluster heartbeat refresh failed"
                     );
                 }
-                reap_and_cleanup(&cluster, pubsub.as_ref()).await;
+                reap_and_cleanup(&cluster, pubsub.as_ref(), &room_partitioner).await;
             }
         }
     }
@@ -510,6 +608,7 @@ async fn run_cluster_monitor(
 async fn reap_and_cleanup(
     cluster: &Arc<dyn ClusterMembership>,
     pubsub: Option<&Arc<dyn PubSubBackend>>,
+    room_partitioner: &RoomPartitioner,
 ) {
     match cluster.reap_expired_nodes().await {
         Ok(expired_nodes) => {
@@ -544,6 +643,17 @@ async fn reap_and_cleanup(
                 node_id = %cluster.local_node().node_id,
                 error = %err,
                 "cluster dead-node reaper check failed"
+            );
+        }
+    }
+
+    match cluster.discover_nodes().await {
+        Ok(nodes) => room_partitioner.sync_from_nodes(&nodes),
+        Err(err) => {
+            tracing::warn!(
+                node_id = %cluster.local_node().node_id,
+                error = %err,
+                "failed to refresh consistent hash ring from cluster membership"
             );
         }
     }
@@ -727,6 +837,7 @@ struct ConnectionSpawnContext {
     room_manager: RoomManager,
     session_registry: SessionRegistry,
     presence_manager: PresenceManager,
+    room_partitioner: RoomPartitioner,
     reliability_config: ReliabilityConfig,
     security_config: SecurityConfig,
     ip_rate_limiter: IpRateLimiter,
@@ -755,6 +866,7 @@ where
         ctx.session_registry,
     )
     .with_presence_manager(ctx.presence_manager)
+    .with_room_partitioner(ctx.room_partitioner)
     .with_reliability_config(ctx.reliability_config)
     .with_security_config(ctx.security_config)
     .with_ip_rate_limiter(ctx.ip_rate_limiter)
