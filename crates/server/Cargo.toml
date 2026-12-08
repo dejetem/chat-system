@@ -11,10 +11,14 @@ cluster = { path = "../cluster" }
 config = { path = "../config" }
 protocol = { path = "../protocol" }
 pubsub = { path = "../pubsub" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 storage = { path = "../storage" }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1"
+uuid = { version = "1.8", features = ["v4"] }

@@ -27,11 +27,13 @@ use crate::error::{
     ERR_PAYLOAD_TOO_LARGE, ERR_PROTOCOL_ERROR, ERR_TOO_MANY_REQUESTS, ERR_UNAUTHORIZED,
 };
 use crate::framed::{FrameReader, FrameWriter};
+use crate::metrics::ServerMetrics;
 use crate::presence::PresenceManager;
 use crate::rate_limit::{ConnectionRateLimiter, IpRateLimiter};
 use crate::reliability::{DeliveryKind, DeliveryTracker, IdempotencyStore};
 use crate::room::RoomManager;
 use crate::session::{DirectDelivery, SessionRegistry};
+use crate::telemetry::OtlpTracer;
 
 const OUTBOUND_CHANNEL_CAPACITY: usize = 256;
 const RATE_LIMIT_AUDIT_COOLDOWN: Duration = Duration::from_secs(5);
@@ -159,6 +161,9 @@ pub struct Connection<R, W> {
     ip_rate_limiter: Option<IpRateLimiter>,
     last_rate_limit_audit: Option<tokio::time::Instant>,
     audit_logger: AuditLogger,
+    metrics: ServerMetrics,
+    tracer: OtlpTracer,
+    frame_had_error: bool,
     storage: Option<Arc<dyn ChatStorage>>,
     pubsub: Option<Arc<dyn PubSubBackend>>,
     room_history_limit: usize,
@@ -221,6 +226,9 @@ where
             ip_rate_limiter: None,
             last_rate_limit_audit: None,
             audit_logger: AuditLogger::new(None),
+            metrics: ServerMetrics::default(),
+            tracer: OtlpTracer::noop(),
+            frame_had_error: false,
             storage: None,
             pubsub: None,
             room_history_limit: DEFAULT_HISTORY_LIMIT,
@@ -264,6 +272,18 @@ where
     /// Attaches a shared node-level IP rate limiter for cross-connection authentication throttling.
     pub fn with_ip_rate_limiter(mut self, ip_rate_limiter: IpRateLimiter) -> Self {
         self.ip_rate_limiter = Some(ip_rate_limiter);
+        self
+    }
+
+    /// Attaches shared node-level Prometheus metrics and error-rate alerting.
+    pub fn with_metrics(mut self, metrics: ServerMetrics) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Attaches an optional OpenTelemetry OTLP tracer for distributed span export.
+    pub fn with_tracer(mut self, tracer: OtlpTracer) -> Self {
+        self.tracer = tracer;
         self
     }
 
@@ -471,7 +491,24 @@ where
                             break;
                         }
                         Ok(Some(frame)) => {
-                            if !self.handle_frame(frame).await? {
+                            let started = std::time::Instant::now();
+                            self.frame_had_error = false;
+                            let span = if self.tracer.is_enabled() {
+                                Some(
+                                    self.tracer
+                                        .start_span("chat.handle_frame")
+                                        .with_attr("connection.id", self.id.to_string()),
+                                )
+                            } else {
+                                None
+                            };
+                            let keep_open = self.handle_frame(frame).await?;
+                            let had_error = self.frame_had_error;
+                            self.metrics.observe_frame(started.elapsed(), had_error);
+                            if let Some(span) = span {
+                                span.finish(!had_error && keep_open);
+                            }
+                            if !keep_open {
                                 break;
                             }
                         }
@@ -483,6 +520,7 @@ where
                                 "protocol error on connection"
                             );
                             if matches!(proto_err, ProtocolError::FrameTooLarge) {
+                                self.metrics.record_protocol_error(ERR_PAYLOAD_TOO_LARGE);
                                 let mut event =
                                     AuditEvent::new("frame_too_large", AuditOutcome::Denied)
                                         .with_peer_addr(self.peer_addr.to_string())
@@ -501,6 +539,7 @@ where
                                 }));
                                 let _ = self.writer.write_frame(&err_frame).await;
                             } else if !matches!(proto_err, ProtocolError::UnexpectedEof) {
+                                self.metrics.record_protocol_error(ERR_PROTOCOL_ERROR);
                                 let err_frame = Frame::new(Message::Error(ErrorPayload {
                                     code: ERR_PROTOCOL_ERROR,
                                     message: proto_err.to_string(),
@@ -529,6 +568,8 @@ where
         code: u16,
         message: impl Into<String>,
     ) -> Result<(), ConnectionError> {
+        self.frame_had_error = true;
+        self.metrics.record_error_code(code);
         self.send_message(Message::Error(ErrorPayload {
             code,
             message: message.into(),
@@ -844,7 +885,17 @@ where
 
     async fn handle_frame(&mut self, frame: Frame) -> Result<bool, ConnectionError> {
         if !self.enforce_rate_limit(&frame.message).await? {
+            self.metrics.inc_rate_limited();
             return Ok(self.state.is_authenticated() || !matches!(frame.message, Message::Auth(_)));
+        }
+
+        match &frame.message {
+            Message::RoomMessage(_) => self.metrics.inc_room_message(),
+            Message::PrivateMessage(_) => self.metrics.inc_private_message(),
+            Message::TypingIndicator(_) => self.metrics.inc_typing(),
+            Message::Ack(_) => self.metrics.inc_ack(),
+            Message::AdminAction(_) => self.metrics.inc_admin_action(),
+            _ => {}
         }
 
         match frame.message {
@@ -878,6 +929,8 @@ where
                                 .with_detail("invalid_auth_input"),
                         )
                         .await;
+                    self.frame_had_error = true;
+                    self.metrics.inc_auth_failed();
                     self.send_message(Message::AuthFailed(AuthFailedPayload))
                         .await?;
                     return Ok(false);
@@ -912,6 +965,8 @@ where
                                                 .with_detail("user_banned"),
                                             )
                                             .await;
+                                        self.frame_had_error = true;
+                                        self.metrics.inc_auth_failed();
                                         self.send_message(Message::AuthFailed(AuthFailedPayload))
                                             .await?;
                                         return Ok(false);
@@ -953,6 +1008,7 @@ where
                             )
                             .await;
                         self.state = ConnectionState::Authenticated(user);
+                        self.metrics.inc_auth_success();
                         self.send_message(Message::AuthOk(AuthOkPayload)).await?;
 
                         if self.pubsub.is_none() && reg.first_local_session {
@@ -1009,6 +1065,8 @@ where
                                     .with_detail(err.to_string()),
                             )
                             .await;
+                        self.frame_had_error = true;
+                        self.metrics.inc_auth_failed();
                         self.send_message(Message::AuthFailed(AuthFailedPayload))
                             .await?;
                         Ok(false)
