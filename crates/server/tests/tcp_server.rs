@@ -5,7 +5,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use auth::{Claims, JwtAuthenticator, Role};
 use cluster::{ClusterEvent, ClusterMembership, InMemoryClusterHub, NodeInfo, RoomPartitioner};
-use config::{RateLimitConfig, ReliabilityConfig, SecurityConfig, ServerConfig};
+use config::{
+    ObservabilityConfig, RateLimitConfig, ReliabilityConfig, SecurityConfig, ServerConfig,
+};
 use protocol::{
     AckPayload, AdminActionPayload, AdminCommand, AuthFailedPayload, AuthOkPayload, AuthPayload,
     Frame, HEADER_SIZE, JoinRoomPayload, LeaveRoomPayload, MAGIC, Message, MessageType,
@@ -20,13 +22,13 @@ use rustls_pki_types::ServerName;
 use rustls_pki_types::pem::PemObject;
 use server::{
     ERR_FORBIDDEN, ERR_NOT_FOUND, ERR_PAYLOAD_TOO_LARGE, ERR_PROTOCOL_ERROR, ERR_TOO_MANY_REQUESTS,
-    ERR_UNAUTHORIZED, FrameReader, FrameWriter, RoomManager, Server, SessionRegistry,
-    TlsAcceptorConfig, encode_proxy_v2_header,
+    ERR_UNAUTHORIZED, FrameReader, FrameWriter, ObservabilityServer, OtlpTracer, RoomManager,
+    Server, ServerMetrics, SessionRegistry, TlsAcceptorConfig, encode_proxy_v2_header,
 };
 use storage::{ChatStorage, InMemoryStorage};
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
-use tokio::sync::oneshot;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{oneshot, watch};
 use tokio_rustls::TlsConnector;
 
 struct TestServer {
@@ -3081,4 +3083,185 @@ async fn tcp_proxy_protocol_v2_isolates_per_client_ip_rate_limits_behind_lb() {
     wait_for_zero_connections(&active_connections).await;
     shutdown_tx.send(()).unwrap();
     server_handle.await.unwrap().unwrap();
+}
+
+async fn http_get(addr: SocketAddr, path: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    String::from_utf8(buf).unwrap()
+}
+
+#[tokio::test]
+async fn tcp_observability_metrics_health_readyz_alerts_and_otlp_export() {
+    // 1. Start a loopback mock OTLP/HTTP collector to verify real OTLP/JSON span export.
+    let otlp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let otlp_addr = otlp_listener.local_addr().unwrap();
+    let (otlp_tx, otlp_rx) = oneshot::channel::<String>();
+    let otlp_mock = tokio::spawn(async move {
+        let (mut sock, _) = otlp_listener.accept().await.unwrap();
+        let mut req_buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            req_buf.extend_from_slice(&tmp[..n]);
+            let text = String::from_utf8_lossy(&req_buf);
+            if text.contains("resourceSpans") && text.contains("chat.handle_frame") {
+                break;
+            }
+        }
+        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = otlp_tx.send(String::from_utf8_lossy(&req_buf).into_owned());
+    });
+
+    // 2. Configure low error-rate spike threshold so the test can deterministically trigger an alert.
+    let obs_cfg = ObservabilityConfig {
+        error_rate_window_secs: 60,
+        error_rate_threshold_pct: 20,
+        error_rate_min_samples: 4,
+        alert_cooldown_secs: 60,
+        ..ObservabilityConfig::default()
+    };
+    let metrics = ServerMetrics::new("obs-node", "eu-west-1", &obs_cfg);
+    let tracer = OtlpTracer::spawn_http_exporter(
+        format!("http://{otlp_addr}/v1/traces"),
+        "chat-node",
+        "obs-node",
+    )
+    .unwrap();
+
+    // 3. Start ObservabilityServer (/metrics, /healthz, /readyz, /alerts) + chat Server.
+    let obs_server = ObservabilityServer::new("127.0.0.1", 0, metrics.clone());
+    let obs_listener = obs_server.bind().await.unwrap();
+    let obs_addr = obs_listener.local_addr().unwrap();
+    let (obs_shutdown_tx, obs_shutdown_rx) = watch::channel(false);
+    let obs_handle = tokio::spawn(async move {
+        obs_server
+            .run_with_listener(obs_listener, obs_shutdown_rx)
+            .await
+            .unwrap();
+    });
+
+    let auth = Arc::new(JwtAuthenticator::from_secret("obs-secret").unwrap());
+    let server = Server::new(
+        ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+        NodeInfo::new("obs-node".to_string(), "eu-west-1".to_string(), 0),
+        Arc::clone(&auth) as Arc<dyn auth::Authenticator>,
+    )
+    .with_metrics(metrics.clone())
+    .with_tracer(tracer);
+    let chat_listener = server.bind().await.unwrap();
+    let chat_addr = chat_listener.local_addr().unwrap();
+    let active_connections = server.active_connections_counter();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        server
+            .run_with_listener(chat_listener, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    // Wait briefly until server marks itself ready.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !metrics.is_ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let health = http_get(obs_addr, "/healthz").await;
+    assert!(health.starts_with("HTTP/1.1 200 OK"));
+    assert!(health.contains("\"status\":\"ok\""));
+    assert!(health.contains("\"node_id\":\"obs-node\""));
+
+    let ready = http_get(obs_addr, "/readyz").await;
+    assert!(ready.starts_with("HTTP/1.1 200 OK"));
+    assert!(ready.contains("\"ready\":true"));
+
+    // Connect an authenticated client, send a room message, then trigger 4xx errors to trip alert.
+    let (mut alice_r, mut alice_w) = connect_authenticated_client(chat_addr, &auth, "alice").await;
+    alice_w
+        .write_frame(&Frame::new(Message::JoinRoom(JoinRoomPayload {
+            room_id: 1,
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_r.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(AckPayload { message_id: 1 })
+    );
+    alice_w
+        .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+            1,
+            "obs-hello",
+        ))))
+        .await
+        .unwrap();
+    assert!(matches!(
+        alice_r.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(_)
+    ));
+
+    // Trigger 3 forbidden room-message errors (room 999 not joined) -> pushes error rate >= 20%.
+    for _ in 0..3 {
+        alice_w
+            .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+                999, "denied",
+            ))))
+            .await
+            .unwrap();
+        match alice_r.read_frame().await.unwrap().unwrap().message {
+            Message::Error(err) => assert_eq!(err.code, ERR_FORBIDDEN),
+            other => panic!("expected 403 error, got {other:?}"),
+        }
+    }
+
+    let prom = http_get(obs_addr, "/metrics").await;
+    assert!(prom.starts_with("HTTP/1.1 200 OK"));
+    assert!(prom.contains("chat_active_connections 1"));
+    assert!(prom.contains("chat_messages_total{kind=\"room\"} 4"));
+    assert!(prom.contains("chat_errors_total{class=\"4xx\"} 3"));
+    assert!(prom.contains("chat_error_rate_alert_active 1"));
+    assert!(prom.contains("chat_frame_handle_duration_seconds_bucket{le=\"+Inf\"}"));
+
+    let alerts = http_get(obs_addr, "/alerts").await;
+    assert!(alerts.starts_with("HTTP/1.1 200 OK"));
+    assert!(alerts.contains("\"alert_active\":true"));
+    assert!(alerts.contains("\"alerts_triggered_total\":1"));
+
+    let not_found = http_get(obs_addr, "/unknown").await;
+    assert!(not_found.starts_with("HTTP/1.1 404 Not Found"));
+
+    // Shut down chat server -> /readyz flips immediately to 503 Service Unavailable.
+    drop((alice_w, alice_r));
+    wait_for_zero_connections(&active_connections).await;
+    shutdown_tx.send(()).unwrap();
+    server_handle.await.unwrap().unwrap();
+
+    let not_ready = http_get(obs_addr, "/readyz").await;
+    assert!(not_ready.starts_with("HTTP/1.1 503 Service Unavailable"));
+    assert!(not_ready.contains("\"ready\":false"));
+
+    // Verify OTLP/HTTP collector received the exported span batch.
+    let otlp_payload = tokio::time::timeout(Duration::from_secs(5), otlp_rx)
+        .await
+        .expect("timed out waiting for OTLP span export")
+        .unwrap();
+    assert!(otlp_payload.contains("POST /v1/traces"));
+    assert!(otlp_payload.contains("chat.handle_frame"));
+    otlp_mock.await.unwrap();
+
+    let _ = obs_shutdown_tx.send(true);
+    obs_handle.await.unwrap();
 }

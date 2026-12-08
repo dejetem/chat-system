@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::Context;
 use auth::Authenticator;
 use cluster::{ClusterMembership, DEFAULT_VIRTUAL_NODES, NodeInfo, RoomPartitioner};
-use config::{ReliabilityConfig, SecurityConfig, ServerConfig};
+use config::{ObservabilityConfig, ReliabilityConfig, SecurityConfig, ServerConfig};
 use protocol::{
     ErrorPayload, Frame, Message, PrivateMessagePayload, RoomMessagePayload,
     TypingIndicatorPayload, TypingTarget,
@@ -22,30 +22,39 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::audit::{AuditEvent, AuditLogger, AuditOutcome};
 use crate::connection::{Connection, ConnectionId, DEFAULT_AUTH_TIMEOUT};
 use crate::error::ERR_FORBIDDEN;
+use crate::metrics::ServerMetrics;
 use crate::presence::PresenceManager;
 use crate::proxy_protocol::read_proxy_v2_peer;
 use crate::rate_limit::IpRateLimiter;
 use crate::reliability::IdempotencyStore;
 use crate::room::RoomManager;
 use crate::session::{DirectDelivery, SessionRegistry};
+use crate::telemetry::OtlpTracer;
 use crate::tls::TlsAcceptorConfig;
 
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 
-struct ActiveConnectionGuard(Arc<AtomicUsize>);
+struct ActiveConnectionGuard {
+    counter: Arc<AtomicUsize>,
+    metrics: ServerMetrics,
+}
 
 impl ActiveConnectionGuard {
-    fn new(counter: Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::Relaxed);
-        Self(counter)
+    fn new(counter: Arc<AtomicUsize>, metrics: ServerMetrics) -> Self {
+        let active = counter.fetch_add(1, Ordering::Relaxed) + 1;
+        metrics.inc_connections_accepted();
+        metrics.set_active_connections(active);
+        Self { counter, metrics }
     }
 }
 
 impl Drop for ActiveConnectionGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        let prev = self.counter.fetch_sub(1, Ordering::Relaxed);
+        self.metrics.inc_connections_closed();
+        self.metrics.set_active_connections(prev.saturating_sub(1));
     }
 }
 
@@ -61,6 +70,8 @@ pub struct Server {
     reliability_config: ReliabilityConfig,
     security_config: SecurityConfig,
     ip_rate_limiter: IpRateLimiter,
+    metrics: ServerMetrics,
+    tracer: OtlpTracer,
     tls: Option<TlsAcceptorConfig>,
     idempotency_store: IdempotencyStore,
     storage: Option<Arc<dyn ChatStorage>>,
@@ -83,6 +94,11 @@ impl Server {
         let reliability_config = ReliabilityConfig::default();
         let security_config = SecurityConfig::default();
         let ip_rate_limiter = IpRateLimiter::new(&security_config.rate_limit);
+        let metrics = ServerMetrics::new(
+            node.node_id.clone(),
+            node.region.clone(),
+            &ObservabilityConfig::default(),
+        );
         let idempotency_store = IdempotencyStore::new(reliability_config.dedup_cache_capacity);
         Self {
             config,
@@ -95,6 +111,8 @@ impl Server {
             reliability_config,
             security_config,
             ip_rate_limiter,
+            metrics,
+            tracer: OtlpTracer::noop(),
             tls: None,
             idempotency_store,
             storage: None,
@@ -236,6 +254,28 @@ impl Server {
         self.tls.is_some()
     }
 
+    /// Replaces the shared [`ServerMetrics`] registry used by this server and its connections.
+    pub fn with_metrics(mut self, metrics: ServerMetrics) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// Returns a reference to this server's [`ServerMetrics`] registry.
+    pub fn metrics(&self) -> &ServerMetrics {
+        &self.metrics
+    }
+
+    /// Attaches an [`OtlpTracer`] for exporting OpenTelemetry spans.
+    pub fn with_tracer(mut self, tracer: OtlpTracer) -> Self {
+        self.tracer = tracer;
+        self
+    }
+
+    /// Returns a reference to this server's [`OtlpTracer`].
+    pub fn tracer(&self) -> &OtlpTracer {
+        &self.tracer
+    }
+
     /// Returns the number of currently active client connections.
     pub fn active_connections(&self) -> usize {
         self.active_connections.load(Ordering::Relaxed)
@@ -292,6 +332,8 @@ impl Server {
                 .context("failed to register node in cluster membership")?;
             if let Ok(nodes) = cluster.discover_nodes().await {
                 self.room_partitioner.sync_from_nodes(&nodes);
+                self.metrics
+                    .set_cluster_nodes(self.room_partitioner.active_nodes().len());
             }
             tracing::info!(
                 node_id = %self.node.node_id,
@@ -305,6 +347,7 @@ impl Server {
                 Arc::clone(cluster),
                 self.pubsub.clone(),
                 self.room_partitioner.clone(),
+                self.metrics.clone(),
                 Arc::clone(&self.active_connections),
                 shutdown_tx.subscribe(),
             )))
@@ -333,11 +376,13 @@ impl Server {
             ))
         });
 
+        self.metrics.set_ready(true);
         tokio::pin!(shutdown);
 
         loop {
             tokio::select! {
                 _ = &mut shutdown => {
+                    self.metrics.set_ready(false);
                     tracing::info!(
                         node_id = %self.node.node_id,
                         active_connections = self.active_connections(),
@@ -363,6 +408,8 @@ impl Server {
                                 reliability_config: self.reliability_config.clone(),
                                 security_config: self.security_config.clone(),
                                 ip_rate_limiter: self.ip_rate_limiter.clone(),
+                                metrics: self.metrics.clone(),
+                                tracer: self.tracer.clone(),
                                 idempotency_store: self.idempotency_store.clone(),
                                 storage: self.storage.clone(),
                                 pubsub: self.pubsub.clone(),
@@ -370,7 +417,10 @@ impl Server {
                                 auth_timeout: self.auth_timeout,
                                 shutdown_rx: shutdown_tx.subscribe(),
                             };
-                            let guard = ActiveConnectionGuard::new(Arc::clone(&self.active_connections));
+                            let guard = ActiveConnectionGuard::new(
+                                Arc::clone(&self.active_connections),
+                                self.metrics.clone(),
+                            );
                             let tls = self.tls.clone();
 
                             tasks.spawn(async move {
@@ -454,6 +504,7 @@ impl Server {
                                             return;
                                         }
                                         Ok(Err(err)) => {
+                                            ctx.metrics.inc_tls_failure();
                                             tracing::warn!(
                                                 connection_id = %ctx.conn_id,
                                                 peer = %ctx.peer_addr,
@@ -473,6 +524,7 @@ impl Server {
                                             return;
                                         }
                                         Err(_) => {
+                                            ctx.metrics.inc_tls_failure();
                                             tracing::warn!(
                                                 connection_id = %ctx.conn_id,
                                                 peer = %ctx.peer_addr,
@@ -568,6 +620,7 @@ async fn run_cluster_monitor(
     cluster: Arc<dyn ClusterMembership>,
     pubsub: Option<Arc<dyn PubSubBackend>>,
     room_partitioner: RoomPartitioner,
+    metrics: ServerMetrics,
     active_connections: Arc<AtomicUsize>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -575,7 +628,7 @@ async fn run_cluster_monitor(
         return;
     }
 
-    reap_and_cleanup(&cluster, pubsub.as_ref(), &room_partitioner).await;
+    reap_and_cleanup(&cluster, pubsub.as_ref(), &room_partitioner, &metrics).await;
 
     let mut interval = tokio::time::interval(cluster.heartbeat_interval());
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -599,7 +652,7 @@ async fn run_cluster_monitor(
                         "cluster heartbeat refresh failed"
                     );
                 }
-                reap_and_cleanup(&cluster, pubsub.as_ref(), &room_partitioner).await;
+                reap_and_cleanup(&cluster, pubsub.as_ref(), &room_partitioner, &metrics).await;
             }
         }
     }
@@ -609,6 +662,7 @@ async fn reap_and_cleanup(
     cluster: &Arc<dyn ClusterMembership>,
     pubsub: Option<&Arc<dyn PubSubBackend>>,
     room_partitioner: &RoomPartitioner,
+    metrics: &ServerMetrics,
 ) {
     match cluster.reap_expired_nodes().await {
         Ok(expired_nodes) => {
@@ -648,7 +702,10 @@ async fn reap_and_cleanup(
     }
 
     match cluster.discover_nodes().await {
-        Ok(nodes) => room_partitioner.sync_from_nodes(&nodes),
+        Ok(nodes) => {
+            room_partitioner.sync_from_nodes(&nodes);
+            metrics.set_cluster_nodes(room_partitioner.active_nodes().len());
+        }
         Err(err) => {
             tracing::warn!(
                 node_id = %cluster.local_node().node_id,
@@ -841,6 +898,8 @@ struct ConnectionSpawnContext {
     reliability_config: ReliabilityConfig,
     security_config: SecurityConfig,
     ip_rate_limiter: IpRateLimiter,
+    metrics: ServerMetrics,
+    tracer: OtlpTracer,
     idempotency_store: IdempotencyStore,
     storage: Option<Arc<dyn ChatStorage>>,
     pubsub: Option<Arc<dyn PubSubBackend>>,
@@ -870,6 +929,8 @@ where
     .with_reliability_config(ctx.reliability_config)
     .with_security_config(ctx.security_config)
     .with_ip_rate_limiter(ctx.ip_rate_limiter)
+    .with_metrics(ctx.metrics)
+    .with_tracer(ctx.tracer)
     .with_idempotency_store(ctx.idempotency_store)
     .with_auth_timeout(ctx.auth_timeout)
     .with_room_history_limit(ctx.room_history_limit);

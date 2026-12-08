@@ -6,16 +6,28 @@ use auth::JwtAuthenticator;
 use cluster::{ClusterMembership, NodeInfo, RedisClusterMembership};
 use config::Config;
 use pubsub::RedisPubSub;
-use server::{Server, load_tls_acceptor};
+use server::{ObservabilityServer, OtlpTracer, Server, ServerMetrics, load_tls_acceptor};
 use storage::{PgStorage, S3Config, S3MediaStorage};
+use tokio::sync::watch;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Initialize logging
-    tracing_subscriber::fmt()
-        .with_target(false)
-        .compact()
-        .init();
+    // Initialize structured logging honoring OBSERVABILITY_LOG_FORMAT (compact | pretty | json)
+    let log_format = std::env::var("OBSERVABILITY_LOG_FORMAT")
+        .unwrap_or_else(|_| "compact".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    match log_format.as_str() {
+        "pretty" => {
+            tracing_subscriber::fmt().with_target(false).pretty().init();
+        }
+        _ => {
+            tracing_subscriber::fmt()
+                .with_target(false)
+                .compact()
+                .init();
+        }
+    }
 
     // Load and validate configuration
     let config = Config::from_env();
@@ -23,6 +35,10 @@ async fn main() -> Result<()> {
         .cluster
         .validate()
         .map_err(|msg| anyhow::anyhow!("invalid cluster configuration: {msg}"))?;
+    config
+        .observability
+        .validate()
+        .map_err(|msg| anyhow::anyhow!("invalid observability configuration: {msg}"))?;
 
     // Create this chat node
     let mut node = NodeInfo::new(
@@ -111,6 +127,50 @@ async fn main() -> Result<()> {
         tracing::info!("TLS_CERT_PATH/TLS_KEY_PATH not configured; listening on plaintext TCP");
     }
 
+    let metrics = ServerMetrics::new(
+        node.node_id.clone(),
+        node.region.clone(),
+        &config.observability,
+    );
+    let tracer = if let Some(endpoint) = &config.observability.otlp_endpoint {
+        tracing::info!(
+            endpoint = %endpoint,
+            service_name = %config.observability.service_name,
+            "OpenTelemetry OTLP/HTTP span exporter enabled"
+        );
+        OtlpTracer::spawn_http_exporter(
+            endpoint.clone(),
+            config.observability.service_name.clone(),
+            node.node_id.clone(),
+        )
+        .context("failed to initialize OTLP span exporter")?
+    } else {
+        OtlpTracer::noop()
+    };
+
+    let (obs_shutdown_tx, obs_shutdown_rx) = watch::channel(false);
+    let obs_handle = if config.observability.enabled {
+        let obs_server = ObservabilityServer::new(
+            &config.observability.host,
+            config.observability.port,
+            metrics.clone(),
+        );
+        let obs_listener = obs_server
+            .bind()
+            .await
+            .context("failed to bind observability HTTP server")?;
+        Some(tokio::spawn(async move {
+            if let Err(err) = obs_server
+                .run_with_listener(obs_listener, obs_shutdown_rx)
+                .await
+            {
+                tracing::warn!(error = %err, "observability HTTP server exited with error");
+            }
+        }))
+    } else {
+        None
+    };
+
     let mut server = Server::new(config.server, node, authenticator)
         .with_storage(Arc::new(pg_storage))
         .with_pubsub(Arc::new(redis_pubsub))
@@ -118,12 +178,19 @@ async fn main() -> Result<()> {
         .with_virtual_nodes(config.cluster.virtual_nodes)
         .with_reliability_config(config.reliability.clone())
         .with_security_config(config.security.clone())
+        .with_metrics(metrics)
+        .with_tracer(tracer)
         .with_room_history_limit(config.database.room_history_limit)
         .with_auth_timeout(Duration::from_secs(config.auth.auth_timeout_secs));
     if let Some(tls) = tls_acceptor {
         server = server.with_tls(tls);
     }
-    server.run().await?;
+    let run_res = server.run().await;
+    let _ = obs_shutdown_tx.send(true);
+    if let Some(handle) = obs_handle {
+        let _ = handle.await;
+    }
+    run_res?;
 
     Ok(())
 }

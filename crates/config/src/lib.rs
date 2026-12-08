@@ -3,6 +3,7 @@ pub mod auth;
 pub mod cluster;
 pub mod database;
 pub mod media;
+pub mod observability;
 pub mod redis;
 pub mod reliability;
 pub mod security;
@@ -13,6 +14,7 @@ pub use auth::AuthConfig;
 pub use cluster::ClusterConfig;
 pub use database::DatabaseConfig;
 pub use media::MediaConfig;
+pub use observability::ObservabilityConfig;
 pub use redis::RedisConfig;
 pub use reliability::ReliabilityConfig;
 pub use security::{RateLimitConfig, SecurityConfig, TlsConfig};
@@ -190,6 +192,37 @@ impl Config {
                 .expect("Invalid SECURITY_MAX_PRESENCE_WATCHES_PER_CONN"),
                 trust_proxy_protocol: parse_bool_env("SECURITY_TRUST_PROXY_PROTOCOL")
                     .unwrap_or(false),
+            },
+
+            observability: ObservabilityConfig {
+                enabled: parse_bool_env("OBSERVABILITY_ENABLED").unwrap_or(true),
+                host: non_empty_env("OBSERVABILITY_HOST").unwrap_or_else(|| "0.0.0.0".into()),
+                port: non_empty_env("OBSERVABILITY_PORT")
+                    .unwrap_or_else(|| "9090".into())
+                    .parse()
+                    .expect("Invalid OBSERVABILITY_PORT"),
+                log_format: non_empty_env("OBSERVABILITY_LOG_FORMAT")
+                    .unwrap_or_else(|| "compact".into()),
+                otlp_endpoint: non_empty_env("OTEL_EXPORTER_OTLP_ENDPOINT"),
+                service_name: non_empty_env("OTEL_SERVICE_NAME")
+                    .unwrap_or_else(|| "chat-node".into()),
+                error_rate_window_secs: non_empty_env("OBSERVABILITY_ERROR_WINDOW_SECS")
+                    .unwrap_or_else(|| "60".into())
+                    .parse()
+                    .expect("Invalid OBSERVABILITY_ERROR_WINDOW_SECS"),
+                error_rate_threshold_pct: non_empty_env("OBSERVABILITY_ERROR_THRESHOLD_PCT")
+                    .unwrap_or_else(|| "5".into())
+                    .parse()
+                    .expect("Invalid OBSERVABILITY_ERROR_THRESHOLD_PCT"),
+                error_rate_min_samples: non_empty_env("OBSERVABILITY_ERROR_MIN_SAMPLES")
+                    .unwrap_or_else(|| "20".into())
+                    .parse()
+                    .expect("Invalid OBSERVABILITY_ERROR_MIN_SAMPLES"),
+                alert_cooldown_secs: non_empty_env("OBSERVABILITY_ALERT_COOLDOWN_SECS")
+                    .unwrap_or_else(|| "60".into())
+                    .parse()
+                    .expect("Invalid OBSERVABILITY_ALERT_COOLDOWN_SECS"),
+                alert_webhook_url: non_empty_env("OBSERVABILITY_ALERT_WEBHOOK_URL"),
             },
         }
     }

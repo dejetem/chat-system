@@ -1608,13 +1608,17 @@ dependencies = [
  "config",
  "protocol",
  "pubsub",
+ "reqwest",
  "rustls",
  "rustls-pki-types",
+ "serde",
+ "serde_json",
  "storage",
  "thiserror",
  "tokio",
  "tokio-rustls",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

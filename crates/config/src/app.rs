@@ -1,7 +1,7 @@
 use crate::{
     auth::AuthConfig, cluster::ClusterConfig, database::DatabaseConfig, media::MediaConfig,
-    redis::RedisConfig, reliability::ReliabilityConfig, security::SecurityConfig,
-    server::ServerConfig,
+    observability::ObservabilityConfig, redis::RedisConfig, reliability::ReliabilityConfig,
+    security::SecurityConfig, server::ServerConfig,
 };
 
 #[derive(Debug, Clone)]
@@ -14,4 +14,5 @@ pub struct Config {
     pub media: MediaConfig,
     pub reliability: ReliabilityConfig,
     pub security: SecurityConfig,
+    pub observability: ObservabilityConfig,
 }
