@@ -85,6 +85,7 @@ pub struct SecurityConfig {
     pub max_frame_bytes: usize,
     pub max_rooms_per_conn: usize,
     pub max_presence_watches_per_conn: usize,
+    pub trust_proxy_protocol: bool,
 }
 
 impl Default for SecurityConfig {
@@ -100,6 +101,7 @@ impl Default for SecurityConfig {
             max_frame_bytes: 128 * 1024,
             max_rooms_per_conn: 64,
             max_presence_watches_per_conn: 256,
+            trust_proxy_protocol: false,
         }
     }
 }
