@@ -49,7 +49,7 @@ services:
       minio:
         condition: service_started
     environment:
-      - PORT=${PORT}
+      - PORT=${PORT:-8080}
       - REDIS_URL=${REDIS_URL}
       - DATABASE_URL=${DATABASE_URL}
       - REGION=${REGION}
@@ -60,6 +60,10 @@ services:
       - S3_ACCESS_KEY_ID=${S3_ACCESS_KEY_ID:-minioadmin}
       - S3_SECRET_ACCESS_KEY=${S3_SECRET_ACCESS_KEY:-minioadmin}
       - S3_FORCE_PATH_STYLE=${S3_FORCE_PATH_STYLE:-true}
+      - CLUSTER_HEARTBEAT_INTERVAL_SECS=${CLUSTER_HEARTBEAT_INTERVAL_SECS:-5}
+      - CLUSTER_NODE_TTL_SECS=${CLUSTER_NODE_TTL_SECS:-15}
+      - CLUSTER_VIRTUAL_NODES=${CLUSTER_VIRTUAL_NODES:-128}
+      - CLUSTER_ADVERTISE_ADDR=${CLUSTER_ADVERTISE_ADDR:-}
       - RELIABILITY_ACK_TIMEOUT_MS=${RELIABILITY_ACK_TIMEOUT_MS:-5000}
       - RELIABILITY_MAX_RETRIES=${RELIABILITY_MAX_RETRIES:-3}
       - RELIABILITY_MAX_RETRY_BACKOFF_MS=${RELIABILITY_MAX_RETRY_BACKOFF_MS:-30000}
@@ -77,8 +81,9 @@ services:
       - SECURITY_MAX_FRAME_BYTES=${SECURITY_MAX_FRAME_BYTES:-131072}
       - SECURITY_MAX_ROOMS_PER_CONN=${SECURITY_MAX_ROOMS_PER_CONN:-64}
       - SECURITY_MAX_PRESENCE_WATCHES_PER_CONN=${SECURITY_MAX_PRESENCE_WATCHES_PER_CONN:-256}
-    ports:
-      - "${PORT}"
+      - SECURITY_TRUST_PROXY_PROTOCOL=${SECURITY_TRUST_PROXY_PROTOCOL:-true}
+    expose:
+      - "${PORT:-8080}"
     develop:
       watch:
         - action: rebuild
@@ -87,6 +92,17 @@ services:
             - target/
             - .git/
             - docs/
+            - deploy/
             - docker-compose.yml
             - Dockerfile
             - README.md
+
+  haproxy:
+    image: haproxy:2.9-alpine
+    depends_on:
+      - chat-node
+    volumes:
+      - ./deploy/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - "${LB_PORT:-8080}:8080"
+      - "${LB_STATS_PORT:-8404}:8404"
