@@ -28,6 +28,7 @@ struct MemoryState {
     room_message_indices: HashMap<u64, Vec<usize>>,
     offline_queues: HashMap<String, Vec<usize>>,
     acked_messages: HashSet<(String, u64)>,
+    read_receipts: HashMap<u64, HashSet<String>>,
     audit_logs: Vec<StoredAuditLog>,
 }
 
@@ -45,12 +46,33 @@ impl Default for MemoryState {
             room_message_indices: HashMap::new(),
             offline_queues: HashMap::new(),
             acked_messages: HashSet::new(),
+            read_receipts: HashMap::new(),
             audit_logs: Vec::new(),
         }
     }
 }
 
 impl MemoryState {
+    fn rebuild_message_indexes(&mut self) {
+        self.message_by_id.clear();
+        self.client_msg_index.clear();
+        self.room_message_indices.clear();
+        self.offline_queues.clear();
+        for (idx, msg) in self.messages.iter().enumerate() {
+            self.message_by_id.insert(msg.message_id, idx);
+            if let Some(cid) = &msg.client_msg_id {
+                self.client_msg_index
+                    .insert((msg.sender_username.clone(), cid.clone()), idx);
+            }
+            if let Some(room_id) = msg.room_id {
+                self.room_message_indices
+                    .entry(room_id)
+                    .or_default()
+                    .push(idx);
+            }
+        }
+    }
+
     fn ensure_user(&mut self, username: &str, role: &str, overwrite_role: bool) -> StoredUser {
         if let Some(existing) = self.users.get_mut(username) {
             if overwrite_role {
@@ -540,6 +562,152 @@ impl ChatStorage for InMemoryStorage {
             .acked_messages
             .contains(&(recipient_username, message_id)))
     }
+
+    async fn fetch_room_history_before(
+        &self,
+        room_id: u64,
+        before_message_id: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StorageError> {
+        validate_room_id(room_id)?;
+        let capped = clamp_history_limit(limit);
+        if capped == 0 {
+            return Ok(Vec::new());
+        }
+        let state = self.inner.read().expect("in-memory storage lock poisoned");
+        let Some(indices) = state.room_message_indices.get(&room_id) else {
+            return Ok(Vec::new());
+        };
+        let mut matched: Vec<StoredMessage> = indices
+            .iter()
+            .filter_map(|&idx| state.messages.get(idx))
+            .filter(|msg| before_message_id.is_none_or(|cursor| msg.message_id < cursor))
+            .cloned()
+            .collect();
+        if matched.len() > capped {
+            let start = matched.len() - capped;
+            matched.drain(..start);
+        }
+        Ok(matched)
+    }
+
+    async fn record_read_receipt(
+        &self,
+        reader_username: &str,
+        message_id: u64,
+    ) -> Result<bool, StorageError> {
+        let reader_username = validate_username(reader_username)?;
+        validate_message_id(message_id)?;
+
+        let mut state = self.inner.write().expect("in-memory storage lock poisoned");
+        if !state.message_by_id.contains_key(&message_id) {
+            return Ok(false);
+        }
+        state.ensure_user(&reader_username, "user", false);
+        Ok(state
+            .read_receipts
+            .entry(message_id)
+            .or_default()
+            .insert(reader_username))
+    }
+
+    async fn list_read_receipts(&self, message_id: u64) -> Result<Vec<String>, StorageError> {
+        validate_message_id(message_id)?;
+        let state = self.inner.read().expect("in-memory storage lock poisoned");
+        let mut readers: Vec<String> = state
+            .read_receipts
+            .get(&message_id)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        readers.sort();
+        Ok(readers)
+    }
+
+    async fn delete_user_data(&self, username: &str) -> Result<u64, StorageError> {
+        let username = validate_username(username)?;
+        let mut state = self.inner.write().expect("in-memory storage lock poisoned");
+        let mut deleted = 0u64;
+
+        if state.users.remove(&username).is_some() {
+            deleted += 1;
+        }
+        if let Some(q) = state.offline_queues.remove(&username) {
+            deleted += q.len() as u64;
+        }
+        let before_acks = state.acked_messages.len();
+        state.acked_messages.retain(|(u, _)| u != &username);
+        deleted += (before_acks - state.acked_messages.len()) as u64;
+
+        for readers in state.read_receipts.values_mut() {
+            if readers.remove(&username) {
+                deleted += 1;
+            }
+        }
+
+        let removed_msg_ids: HashSet<u64> = state
+            .messages
+            .iter()
+            .filter(|m| {
+                m.sender_username == username
+                    || m.recipient_username.as_deref() == Some(username.as_str())
+            })
+            .map(|m| m.message_id)
+            .collect();
+        deleted += removed_msg_ids.len() as u64;
+
+        if !removed_msg_ids.is_empty() {
+            state
+                .messages
+                .retain(|m| !removed_msg_ids.contains(&m.message_id));
+            for id in &removed_msg_ids {
+                state.read_receipts.remove(id);
+            }
+            state
+                .acked_messages
+                .retain(|(_, id)| !removed_msg_ids.contains(id));
+
+            // Rebuild positional indexes cleanly after message removal.
+            state.rebuild_message_indexes();
+        }
+
+        for log in &mut state.audit_logs {
+            if log.actor_username.as_deref() == Some(username.as_str()) {
+                log.actor_username = Some("[redacted]".to_string());
+            }
+            if log.target_username.as_deref() == Some(username.as_str()) {
+                log.target_username = Some("[redacted]".to_string());
+            }
+        }
+
+        Ok(deleted)
+    }
+
+    async fn purge_messages_older_than(&self, older_than_secs: u64) -> Result<u64, StorageError> {
+        let cutoff = Utc::now() - chrono::Duration::seconds(older_than_secs as i64);
+        let mut state = self.inner.write().expect("in-memory storage lock poisoned");
+        let expired_ids: HashSet<u64> = state
+            .messages
+            .iter()
+            .filter(|m| m.created_at <= cutoff)
+            .map(|m| m.message_id)
+            .collect();
+        if expired_ids.is_empty() {
+            return Ok(0);
+        }
+        let removed = expired_ids.len() as u64;
+        state
+            .messages
+            .retain(|m| !expired_ids.contains(&m.message_id));
+        for id in &expired_ids {
+            state.read_receipts.remove(id);
+        }
+        state
+            .acked_messages
+            .retain(|(_, id)| !expired_ids.contains(id));
+
+        state.rebuild_message_indexes();
+        Ok(removed)
+    }
 }
 
 #[cfg(test)]
@@ -886,5 +1054,82 @@ mod tests {
         assert_eq!(latest_two[0].event_type, "event_2");
         assert_eq!(latest_two[1].event_type, "event_3");
         assert!(store.list_audit_logs(0).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_receipts_paginated_history_gdpr_erasure_and_retention_purge() {
+        let store = InMemoryStorage::new();
+        store.upsert_user("alice", "user").await.unwrap();
+        store.upsert_user("bob", "user").await.unwrap();
+
+        let mut ids = Vec::new();
+        for i in 1..=5 {
+            let msg = store
+                .store_room_message(NewRoomMessage {
+                    room_id: 77,
+                    sender_username: "alice".to_string(),
+                    ciphertext: format!("cipher-{i}").into_bytes(),
+                    media_key: None,
+                    client_msg_id: None,
+                })
+                .await
+                .unwrap();
+            ids.push(msg.message_id);
+        }
+
+        // Paginated history before message 4 with limit 2 -> returns messages 2 and 3 in ascending order.
+        let page = store
+            .fetch_room_history_before(77, Some(ids[3]), 2)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].message_id, ids[1]);
+        assert_eq!(page[1].message_id, ids[2]);
+
+        // Read receipts are idempotent and listed sorted by username.
+        assert!(store.record_read_receipt("bob", ids[0]).await.unwrap());
+        assert!(!store.record_read_receipt("bob", ids[0]).await.unwrap());
+        assert!(store.record_read_receipt("alice", ids[0]).await.unwrap());
+        assert_eq!(
+            store.list_read_receipts(ids[0]).await.unwrap(),
+            vec!["alice".to_string(), "bob".to_string()]
+        );
+
+        // Audit log references to alice are redacted on GDPR delete.
+        store
+            .record_audit_log(NewAuditLog {
+                event_type: "auth_success".to_string(),
+                actor_username: Some("alice".to_string()),
+                actor_role: Some("user".to_string()),
+                target_username: None,
+                room_id: None,
+                peer_addr: None,
+                outcome: "success".to_string(),
+                detail: None,
+            })
+            .await
+            .unwrap();
+
+        let deleted_rows = store.delete_user_data("alice").await.unwrap();
+        assert!(deleted_rows >= 6); // user + 5 messages + read receipt
+        assert!(store.get_user_by_username("alice").await.unwrap().is_none());
+        assert!(store.fetch_room_history(77, 10).await.unwrap().is_empty());
+        let logs = store.list_audit_logs(10).await.unwrap();
+        assert_eq!(logs[0].actor_username.as_deref(), Some("[redacted]"));
+
+        // Retention purge with 0s cutoff deletes all current messages.
+        store
+            .store_room_message(NewRoomMessage {
+                room_id: 77,
+                sender_username: "bob".to_string(),
+                ciphertext: b"ephemeral".to_vec(),
+                media_key: None,
+                client_msg_id: None,
+            })
+            .await
+            .unwrap();
+        let purged = store.purge_messages_older_than(0).await.unwrap();
+        assert_eq!(purged, 1);
+        assert!(store.fetch_room_history(77, 10).await.unwrap().is_empty());
     }
 }

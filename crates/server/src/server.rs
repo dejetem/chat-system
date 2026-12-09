@@ -15,7 +15,7 @@ use protocol::{
     TypingIndicatorPayload, TypingTarget,
 };
 use pubsub::{PubSubBackend, PubSubEnvelope};
-use storage::{ChatStorage, DEFAULT_HISTORY_LIMIT};
+use storage::{ChatStorage, DEFAULT_HISTORY_LIMIT, MediaStorage};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
@@ -78,6 +78,7 @@ pub struct Server {
     tls: Option<TlsAcceptorConfig>,
     idempotency_store: IdempotencyStore,
     storage: Option<Arc<dyn ChatStorage>>,
+    media_storage: Option<Arc<dyn MediaStorage>>,
     pubsub: Option<Arc<dyn PubSubBackend>>,
     cluster: Option<Arc<dyn ClusterMembership>>,
     room_history_limit: usize,
@@ -120,6 +121,7 @@ impl Server {
             tls: None,
             idempotency_store,
             storage: None,
+            media_storage: None,
             pubsub: None,
             cluster: None,
             room_history_limit: DEFAULT_HISTORY_LIMIT,
@@ -176,6 +178,17 @@ impl Server {
     /// Returns a reference to the attached [`ChatStorage`] backend, if configured.
     pub fn storage(&self) -> Option<&Arc<dyn ChatStorage>> {
         self.storage.as_ref()
+    }
+
+    /// Attaches a [`MediaStorage`] backend for generating presigned encrypted media URLs.
+    pub fn with_media_storage(mut self, media_storage: Arc<dyn MediaStorage>) -> Self {
+        self.media_storage = Some(media_storage);
+        self
+    }
+
+    /// Returns a reference to the attached [`MediaStorage`] backend, if configured.
+    pub fn media_storage(&self) -> Option<&Arc<dyn MediaStorage>> {
+        self.media_storage.as_ref()
     }
 
     /// Attaches a distributed [`PubSubBackend`] used for cross-node room and direct routing.
@@ -444,6 +457,7 @@ impl Server {
                                 tracer: self.tracer.clone(),
                                 idempotency_store: self.idempotency_store.clone(),
                                 storage: self.storage.clone(),
+                                media_storage: self.media_storage.clone(),
                                 pubsub: self.pubsub.clone(),
                                 room_history_limit: self.room_history_limit,
                                 auth_timeout: self.auth_timeout,
@@ -956,6 +970,7 @@ struct ConnectionSpawnContext {
     tracer: OtlpTracer,
     idempotency_store: IdempotencyStore,
     storage: Option<Arc<dyn ChatStorage>>,
+    media_storage: Option<Arc<dyn MediaStorage>>,
     pubsub: Option<Arc<dyn PubSubBackend>>,
     room_history_limit: usize,
     auth_timeout: Duration,
@@ -992,6 +1007,9 @@ where
     .with_room_history_limit(ctx.room_history_limit);
     if let Some(storage) = ctx.storage {
         conn = conn.with_storage(storage);
+    }
+    if let Some(media_storage) = ctx.media_storage {
+        conn = conn.with_media_storage(media_storage);
     }
     if let Some(pubsub) = ctx.pubsub {
         conn = conn.with_pubsub(pubsub);

@@ -11,10 +11,10 @@ use config::{
 };
 use protocol::{
     AckPayload, AdminActionPayload, AdminCommand, AuthFailedPayload, AuthOkPayload, AuthPayload,
-    Frame, HEADER_SIZE, JoinRoomPayload, LeaveRoomPayload, MAGIC, Message, MessageType,
-    PingPayload, PongPayload, PresenceQueryPayload, PresenceSubscribePayload,
-    PresenceUpdatePayload, PrivateMessagePayload, RoomMessagePayload, TypingIndicatorPayload,
-    TypingTarget, Version,
+    FetchHistoryPayload, Frame, HEADER_SIZE, JoinRoomPayload, LeaveRoomPayload, MAGIC,
+    MediaOperation, MediaRequestPayload, Message, MessageType, PingPayload, PongPayload,
+    PresenceQueryPayload, PresenceSubscribePayload, PresenceUpdatePayload, PrivateMessagePayload,
+    ReadReceiptPayload, RoomMessagePayload, TypingIndicatorPayload, TypingTarget, Version,
 };
 use pubsub::{InMemoryPubSubHub, PubSubBackend};
 use rustls::crypto::ring;
@@ -26,7 +26,7 @@ use server::{
     ERR_UNAUTHORIZED, FrameReader, FrameWriter, ObservabilityServer, OtlpTracer, RoomManager,
     Server, ServerMetrics, SessionRegistry, TlsAcceptorConfig, encode_proxy_v2_header,
 };
-use storage::{ChatStorage, InMemoryStorage};
+use storage::{ChatStorage, InMemoryMediaStorage, InMemoryStorage};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
@@ -3321,6 +3321,202 @@ async fn tcp_max_connections_cap_rejects_excess_and_updates_metrics() {
     assert!(prom.contains("chat_backpressure_dropped_total 0"));
 
     drop((r1, w1, r2, w2, overflow_r, overflow_w));
+    wait_for_zero_connections(&active_connections).await;
+
+    shutdown_tx.send(()).unwrap();
+    server_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn tcp_media_presign_read_receipts_paginated_history_and_gdpr_purge() {
+    let auth = Arc::new(JwtAuthenticator::from_secret("enterprise-test-secret").unwrap());
+    let storage = Arc::new(InMemoryStorage::new());
+    let media_storage = Arc::new(InMemoryMediaStorage::new("chat-media"));
+
+    let server = Server::new(
+        ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+        NodeInfo::new("enterprise-node".to_string(), "local".to_string(), 0),
+        auth.clone(),
+    )
+    .with_storage(storage.clone())
+    .with_media_storage(media_storage)
+    .with_room_history_limit(10);
+
+    let listener = server.bind().await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let active_connections = server.active_connections_counter();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        server
+            .run_with_listener(listener, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    storage.upsert_user("alice", "admin").await.unwrap();
+    let (mut alice_r, mut alice_w) = connect_authenticated_client(addr, &auth, "alice").await;
+    let (mut bob_r, mut bob_w) = connect_authenticated_client(addr, &auth, "bob").await;
+
+    // 1. S3 presigned media URL upload/download + path traversal rejection.
+    alice_w
+        .write_frame(&Frame::new(Message::MediaRequest(MediaRequestPayload {
+            operation: MediaOperation::Upload,
+            key: "attachments/room-9/pic.bin".to_string(),
+        })))
+        .await
+        .unwrap();
+    match alice_r.read_frame().await.unwrap().unwrap().message {
+        Message::MediaResponse(resp) => {
+            assert_eq!(resp.operation, MediaOperation::Upload);
+            assert!(resp.url.contains("attachments/room-9/pic.bin"));
+            assert_eq!(resp.expires_in_secs, 900);
+        }
+        other => panic!("expected MediaResponse, got {other:?}"),
+    }
+
+    alice_w
+        .write_frame(&Frame::new(Message::MediaRequest(MediaRequestPayload {
+            operation: MediaOperation::Download,
+            key: "../etc/passwd".to_string(),
+        })))
+        .await
+        .unwrap();
+    match alice_r.read_frame().await.unwrap().unwrap().message {
+        Message::Error(err) => assert_eq!(err.code, 400),
+        other => panic!("expected 400 Error for invalid media key, got {other:?}"),
+    }
+
+    // 2. Join room 9, send 3 messages, verify ReadReceipt broadcast & persistence.
+    for (r, w) in [(&mut alice_r, &mut alice_w), (&mut bob_r, &mut bob_w)] {
+        w.write_frame(&Frame::new(Message::JoinRoom(JoinRoomPayload {
+            room_id: 9,
+        })))
+        .await
+        .unwrap();
+        assert!(matches!(
+            r.read_frame().await.unwrap().unwrap().message,
+            Message::Ack(_)
+        ));
+    }
+
+    let mut msg_ids = Vec::new();
+    for i in 1..=3 {
+        alice_w
+            .write_frame(&Frame::new(Message::RoomMessage(RoomMessagePayload::new(
+                9,
+                format!("cipher-msg-{i}"),
+            ))))
+            .await
+            .unwrap();
+        let ack_id = match alice_r.read_frame().await.unwrap().unwrap().message {
+            Message::Ack(ack) => ack.message_id,
+            other => panic!("expected Ack, got {other:?}"),
+        };
+        msg_ids.push(ack_id);
+        assert!(matches!(
+            bob_r.read_frame().await.unwrap().unwrap().message,
+            Message::RoomMessage(_)
+        ));
+    }
+
+    bob_w
+        .write_frame(&Frame::new(Message::ReadReceipt(ReadReceiptPayload {
+            message_id: msg_ids[2],
+            room_id: Some(9),
+            reader: "spoofed".to_string(),
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_r.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(AckPayload {
+            message_id: msg_ids[2]
+        })
+    );
+    assert_eq!(
+        alice_r.read_frame().await.unwrap().unwrap().message,
+        Message::ReadReceipt(ReadReceiptPayload {
+            message_id: msg_ids[2],
+            room_id: Some(9),
+            reader: "bob".to_string(),
+        })
+    );
+    assert_eq!(
+        storage.list_read_receipts(msg_ids[2]).await.unwrap(),
+        vec!["bob".to_string()]
+    );
+
+    // 3. On-demand paginated history fetch strictly before msg_ids[2] with limit 2.
+    bob_w
+        .write_frame(&Frame::new(Message::FetchHistory(FetchHistoryPayload {
+            room_id: 9,
+            before_message_id: Some(msg_ids[2]),
+            limit: 2,
+        })))
+        .await
+        .unwrap();
+    let h1 = bob_r.read_frame().await.unwrap().unwrap().message;
+    let h2 = bob_r.read_frame().await.unwrap().unwrap().message;
+    let h_ack = bob_r.read_frame().await.unwrap().unwrap().message;
+    assert_eq!(
+        h1,
+        Message::RoomMessage(
+            RoomMessagePayload::new(9, "cipher-msg-1").with_message_id(msg_ids[0])
+        )
+    );
+    assert_eq!(
+        h2,
+        Message::RoomMessage(
+            RoomMessagePayload::new(9, "cipher-msg-2").with_message_id(msg_ids[1])
+        )
+    );
+    assert_eq!(h_ack, Message::Ack(AckPayload { message_id: 2 }));
+
+    // 4. GDPR delete: bob cannot delete alice (403), bob can delete own data, admin can purge.
+    bob_w
+        .write_frame(&Frame::new(Message::AdminAction(AdminActionPayload {
+            command: AdminCommand::DeleteUserData {
+                target_username: "alice".to_string(),
+            },
+        })))
+        .await
+        .unwrap();
+    match bob_r.read_frame().await.unwrap().unwrap().message {
+        Message::Error(err) => assert_eq!(err.code, ERR_FORBIDDEN),
+        other => panic!("expected 403 Error, got {other:?}"),
+    }
+
+    bob_w
+        .write_frame(&Frame::new(Message::AdminAction(AdminActionPayload {
+            command: AdminCommand::DeleteUserData {
+                target_username: "bob".to_string(),
+            },
+        })))
+        .await
+        .unwrap();
+    match bob_r.read_frame().await.unwrap().unwrap().message {
+        Message::Ack(ack) => assert!(ack.message_id >= 1),
+        other => panic!("expected GDPR self-delete Ack, got {other:?}"),
+    }
+    assert!(storage.get_user_by_username("bob").await.unwrap().is_none());
+
+    alice_w
+        .write_frame(&Frame::new(Message::AdminAction(AdminActionPayload {
+            command: AdminCommand::PurgeExpiredMessages { older_than_secs: 0 },
+        })))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice_r.read_frame().await.unwrap().unwrap().message,
+        Message::Ack(AckPayload { message_id: 3 })
+    );
+    assert!(storage.fetch_room_history(9, 10).await.unwrap().is_empty());
+
+    drop((alice_r, alice_w, bob_r, bob_w));
     wait_for_zero_connections(&active_connections).await;
 
     shutdown_tx.send(()).unwrap();

@@ -6,6 +6,8 @@ const TAG_KICK_FROM_ROOM: u8 = 0;
 const TAG_SET_USER_ROLE: u8 = 1;
 const TAG_BAN_USER: u8 = 2;
 const TAG_UNBAN_USER: u8 = 3;
+const TAG_DELETE_USER_DATA: u8 = 4;
+const TAG_PURGE_EXPIRED_MESSAGES: u8 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdminCommand {
@@ -23,6 +25,12 @@ pub enum AdminCommand {
     },
     UnbanUser {
         target_username: String,
+    },
+    DeleteUserData {
+        target_username: String,
+    },
+    PurgeExpiredMessages {
+        older_than_secs: u64,
     },
 }
 
@@ -62,6 +70,14 @@ impl BinarySerializable for AdminActionPayload {
                 crate::io::write_u8(buffer, TAG_UNBAN_USER);
                 crate::io::write_string(buffer, target_username);
             }
+            AdminCommand::DeleteUserData { target_username } => {
+                crate::io::write_u8(buffer, TAG_DELETE_USER_DATA);
+                crate::io::write_string(buffer, target_username);
+            }
+            AdminCommand::PurgeExpiredMessages { older_than_secs } => {
+                crate::io::write_u8(buffer, TAG_PURGE_EXPIRED_MESSAGES);
+                crate::io::write_u64(buffer, *older_than_secs);
+            }
         }
     }
 
@@ -81,6 +97,12 @@ impl BinarySerializable for AdminActionPayload {
             },
             TAG_UNBAN_USER => AdminCommand::UnbanUser {
                 target_username: crate::io::read_string(cursor)?,
+            },
+            TAG_DELETE_USER_DATA => AdminCommand::DeleteUserData {
+                target_username: crate::io::read_string(cursor)?,
+            },
+            TAG_PURGE_EXPIRED_MESSAGES => AdminCommand::PurgeExpiredMessages {
+                older_than_secs: crate::io::read_u64(cursor)?,
             },
             _ => return Err(ProtocolError::InvalidPayload),
         };

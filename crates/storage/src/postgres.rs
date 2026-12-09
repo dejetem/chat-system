@@ -645,6 +645,56 @@ impl ChatStorage for PgStorage {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
+    async fn fetch_room_history_before(
+        &self,
+        room_id: u64,
+        before_message_id: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StorageError> {
+        let Some(before_id) = before_message_id else {
+            return self.fetch_room_history(room_id, limit).await;
+        };
+        let room_id_i64 = validate_room_id(room_id)?;
+        let before_id_i64 = validate_message_id(before_id)?;
+        let capped = clamp_history_limit(limit);
+        if capped == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(capped)
+            .map_err(|_| StorageError::Validation("history limit out of range".to_string()))?;
+
+        let rows = sqlx::query_as::<_, MessageRow>(
+            "SELECT message_id, sender_id, sender_username, room_id, recipient_id, \
+                    recipient_username, body, media_key, client_msg_id, created_at \
+             FROM ( \
+                 SELECT \
+                     m.message_id, \
+                     m.sender_id, \
+                     su.username AS sender_username, \
+                     m.room_id, \
+                     m.recipient_id, \
+                     CAST(NULL AS TEXT) AS recipient_username, \
+                     m.body, \
+                     m.media_key, \
+                     m.client_msg_id, \
+                     m.created_at \
+                 FROM messages m \
+                 INNER JOIN users su ON su.id = m.sender_id \
+                 WHERE m.room_id = $1 AND m.message_id < $2 \
+                 ORDER BY m.message_id DESC \
+                 LIMIT $3 \
+             ) sub \
+             ORDER BY sub.message_id ASC",
+        )
+        .bind(room_id_i64)
+        .bind(before_id_i64)
+        .bind(limit_i64)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(TryInto::try_into).collect()
+    }
+
     async fn store_private_message(
         &self,
         msg: NewPrivateMessage,
@@ -912,5 +962,119 @@ impl ChatStorage for PgStorage {
         .await?;
 
         Ok(acked)
+    }
+
+    async fn record_read_receipt(
+        &self,
+        reader_username: &str,
+        message_id: u64,
+    ) -> Result<bool, StorageError> {
+        let reader_username = validate_username(reader_username)?;
+        let message_id_i64 = validate_message_id(message_id)?;
+
+        let mut tx = self.pool.begin().await?;
+        let exists = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM messages WHERE message_id = $1)",
+        )
+        .bind(message_id_i64)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !exists {
+            tx.commit().await?;
+            return Ok(false);
+        }
+
+        let reader_id = ensure_user_id(&mut tx, &reader_username).await?;
+        let res = sqlx::query(
+            "INSERT INTO message_read_receipts (message_id, reader_id) \
+             VALUES ($1, $2) \
+             ON CONFLICT (message_id, reader_id) DO NOTHING",
+        )
+        .bind(message_id_i64)
+        .bind(reader_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn list_read_receipts(&self, message_id: u64) -> Result<Vec<String>, StorageError> {
+        let message_id_i64 = validate_message_id(message_id)?;
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT u.username \
+             FROM message_read_receipts r \
+             INNER JOIN users u ON u.id = r.reader_id \
+             WHERE r.message_id = $1 \
+             ORDER BY u.username ASC",
+        )
+        .bind(message_id_i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    async fn delete_user_data(&self, username: &str) -> Result<u64, StorageError> {
+        let username = validate_username(username)?;
+        let mut tx = self.pool.begin().await?;
+
+        let user_id = sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE username = $1")
+            .bind(&username)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+        let mut deleted = 0u64;
+        if let Some(uid) = user_id {
+            deleted += sqlx::query("DELETE FROM message_read_receipts WHERE reader_id = $1")
+                .bind(uid)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            deleted += sqlx::query("DELETE FROM message_acks WHERE recipient_id = $1")
+                .bind(uid)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            deleted += sqlx::query("DELETE FROM offline_messages WHERE recipient_id = $1")
+                .bind(uid)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            deleted +=
+                sqlx::query("DELETE FROM messages WHERE sender_id = $1 OR recipient_id = $1")
+                    .bind(uid)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            deleted += sqlx::query("DELETE FROM users WHERE id = $1")
+                .bind(uid)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        }
+
+        let _ = sqlx::query(
+            "UPDATE audit_logs SET actor_username = '[redacted]' WHERE actor_username = $1",
+        )
+        .bind(&username)
+        .execute(&mut *tx)
+        .await?;
+        let _ = sqlx::query(
+            "UPDATE audit_logs SET target_username = '[redacted]' WHERE target_username = $1",
+        )
+        .bind(&username)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    async fn purge_messages_older_than(&self, older_than_secs: u64) -> Result<u64, StorageError> {
+        let cutoff = Utc::now() - chrono::Duration::seconds(older_than_secs as i64);
+        let res = sqlx::query("DELETE FROM messages WHERE created_at <= $1")
+            .bind(cutoff)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
     }
 }
