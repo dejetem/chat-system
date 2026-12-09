@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: chat-node
+  namespace: chat-system
+  labels:
+    app.kubernetes.io/name: chat-node
+    app.kubernetes.io/part-of: chat-system
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: chat-node
+  ports:
+    - name: chat-tcp
+      port: 8080
+      targetPort: chat-tcp
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: chat-node-metrics
+  namespace: chat-system
+  labels:
+    app.kubernetes.io/name: chat-node
+    app.kubernetes.io/part-of: chat-system
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: chat-node
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+      protocol: TCP
+

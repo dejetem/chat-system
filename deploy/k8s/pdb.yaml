@@ -1,0 +1,14 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: chat-node
+  namespace: chat-system
+  labels:
+    app.kubernetes.io/name: chat-node
+    app.kubernetes.io/part-of: chat-system
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: chat-node
+
