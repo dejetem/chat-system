@@ -146,10 +146,11 @@ async fn async_main(config: Config, opts: StartupOptions) -> Result<()> {
     }
 
     // Initialize S3-compatible media storage configuration if credentials are provided
-    if let Some(s3_config) = S3Config::from_media_config(&config.media)
-        .context("failed to validate S3 media storage configuration")?
+    let media_storage: Option<Arc<dyn storage::MediaStorage>> = if let Some(s3_config) =
+        S3Config::from_media_config(&config.media)
+            .context("failed to validate S3 media storage configuration")?
     {
-        let _media_storage = S3MediaStorage::new(s3_config.clone())
+        let client = S3MediaStorage::new(s3_config.clone())
             .context("failed to initialize S3 media storage client")?;
         tracing::info!(
             bucket = %s3_config.bucket,
@@ -157,9 +158,11 @@ async fn async_main(config: Config, opts: StartupOptions) -> Result<()> {
             endpoint = ?s3_config.endpoint,
             "S3-compatible media storage initialized"
         );
+        Some(Arc::new(client))
     } else {
         tracing::info!("S3 media storage credentials not configured; object client disabled");
-    }
+        None
+    };
 
     // Connect Redis Pub/Sub broker
     let redis_pubsub = RedisPubSub::connect(&config.redis, &node.node_id)
@@ -259,6 +262,9 @@ async fn async_main(config: Config, opts: StartupOptions) -> Result<()> {
         .with_tracer(tracer)
         .with_room_history_limit(config.database.room_history_limit)
         .with_auth_timeout(Duration::from_secs(config.auth.auth_timeout_secs));
+    if let Some(media_storage) = media_storage {
+        server = server.with_media_storage(media_storage);
+    }
     if let Some(tls) = tls_acceptor {
         server = server.with_tls(tls);
     }

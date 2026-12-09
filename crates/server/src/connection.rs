@@ -7,14 +7,15 @@ use auth::{AuthenticatedUser, Authenticator, Role};
 use cluster::RoomPartitioner;
 use config::{ReliabilityConfig, SecurityConfig};
 use protocol::{
-    AckPayload, AdminCommand, AuthFailedPayload, AuthOkPayload, ErrorPayload, Frame, Message,
-    PongPayload, PresenceUpdatePayload, PrivateMessagePayload, ProtocolError, RoomMessagePayload,
+    AckPayload, AdminCommand, AuthFailedPayload, AuthOkPayload, ErrorPayload, Frame,
+    MediaOperation, MediaResponsePayload, Message, PongPayload, PresenceUpdatePayload,
+    PrivateMessagePayload, ProtocolError, ReadReceiptPayload, RoomMessagePayload,
     TypingIndicatorPayload, TypingTarget,
 };
 use pubsub::{PubSubBackend, PubSubEnvelope, PubSubError};
 use storage::{
-    ChatStorage, DEFAULT_HISTORY_LIMIT, MAX_IDENTIFIER_LEN, MediaRef, NewPrivateMessage,
-    NewRoomMessage, StorageError,
+    ChatStorage, DEFAULT_HISTORY_LIMIT, MAX_IDENTIFIER_LEN, MediaRef, MediaStorage,
+    NewPrivateMessage, NewRoomMessage, StorageError,
     validate_optional_client_msg_id as validate_client_msg_id_storage, validate_optional_detail,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -37,6 +38,7 @@ use crate::telemetry::OtlpTracer;
 
 const OUTBOUND_CHANNEL_CAPACITY: usize = 256;
 const RATE_LIMIT_AUDIT_COOLDOWN: Duration = Duration::from_secs(5);
+const DEFAULT_MEDIA_PRESIGN_TTL_SECS: u64 = 900;
 
 /// Default deadline for a newly accepted connection to complete authentication.
 pub const DEFAULT_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -165,6 +167,7 @@ pub struct Connection<R, W> {
     tracer: OtlpTracer,
     frame_had_error: bool,
     storage: Option<Arc<dyn ChatStorage>>,
+    media_storage: Option<Arc<dyn MediaStorage>>,
     pubsub: Option<Arc<dyn PubSubBackend>>,
     room_history_limit: usize,
     auth_timeout: Duration,
@@ -260,6 +263,7 @@ where
             tracer: OtlpTracer::noop(),
             frame_had_error: false,
             storage: None,
+            media_storage: None,
             pubsub: None,
             room_history_limit: DEFAULT_HISTORY_LIMIT,
             auth_timeout: DEFAULT_AUTH_TIMEOUT,
@@ -327,6 +331,12 @@ where
     pub fn with_storage(mut self, storage: Arc<dyn ChatStorage>) -> Self {
         self.audit_logger = AuditLogger::new(Some(Arc::clone(&storage)));
         self.storage = Some(storage);
+        self
+    }
+
+    /// Attaches a [`MediaStorage`] backend for generating presigned encrypted media upload/download URLs.
+    pub fn with_media_storage(mut self, media_storage: Arc<dyn MediaStorage>) -> Self {
+        self.media_storage = Some(media_storage);
         self
     }
 
@@ -1791,10 +1801,156 @@ where
                 Ok(true)
             }
             Message::AdminAction(payload) => self.handle_admin_action(payload.command).await,
+            Message::MediaRequest(payload) => {
+                if !self.state.is_authenticated() {
+                    self.send_error(ERR_UNAUTHORIZED, "authentication required")
+                        .await?;
+                    return Ok(true);
+                }
+                let Some(media_storage) = self.media_storage.clone() else {
+                    self.send_error(ERR_INTERNAL_ERROR, "media object storage is not configured")
+                        .await?;
+                    return Ok(true);
+                };
+                let url_result =
+                    match payload.operation {
+                        MediaOperation::Upload => media_storage
+                            .presign_put_url(&payload.key, DEFAULT_MEDIA_PRESIGN_TTL_SECS),
+                        MediaOperation::Download => media_storage
+                            .presign_get_url(&payload.key, DEFAULT_MEDIA_PRESIGN_TTL_SECS),
+                    };
+                match url_result {
+                    Ok(url) => {
+                        self.send_message(Message::MediaResponse(MediaResponsePayload {
+                            operation: payload.operation,
+                            key: payload.key,
+                            url,
+                            expires_in_secs: DEFAULT_MEDIA_PRESIGN_TTL_SECS,
+                        }))
+                        .await?;
+                    }
+                    Err(StorageError::Validation(msg)) => {
+                        self.send_error(ERR_BAD_REQUEST, msg).await?;
+                    }
+                    Err(err) => {
+                        self.send_storage_error("media_presign", err).await?;
+                    }
+                }
+                Ok(true)
+            }
+            Message::ReadReceipt(payload) => {
+                if !self.state.is_authenticated() {
+                    self.send_error(ERR_UNAUTHORIZED, "authentication required")
+                        .await?;
+                    return Ok(true);
+                }
+                if payload.message_id == 0 {
+                    self.send_error(ERR_BAD_REQUEST, "message_id must be greater than 0")
+                        .await?;
+                    return Ok(true);
+                }
+                let reader = self.state.username().unwrap_or_default().to_string();
+                if let Some(room_id) = payload.room_id
+                    && !self.room_manager.is_subscribed(room_id, self.id)
+                {
+                    self.send_error(ERR_FORBIDDEN, format!("not subscribed to room {room_id}"))
+                        .await?;
+                    return Ok(true);
+                }
+                if let Some(storage) = self.storage.clone()
+                    && let Err(err) = storage
+                        .record_read_receipt(&reader, payload.message_id)
+                        .await
+                {
+                    self.send_storage_error("record_read_receipt", err).await?;
+                    return Ok(true);
+                }
+                if let Some(room_id) = payload.room_id {
+                    let outbound = Frame::new(Message::ReadReceipt(ReadReceiptPayload {
+                        message_id: payload.message_id,
+                        room_id: Some(room_id),
+                        reader,
+                    }));
+                    let outcome = self
+                        .room_manager
+                        .broadcast(room_id, outbound, Some(self.id))
+                        .await;
+                    if outcome.dropped_full > 0 {
+                        self.metrics.add_backpressure_dropped(outcome.dropped_full);
+                    }
+                }
+                self.send_message(Message::Ack(AckPayload {
+                    message_id: payload.message_id,
+                }))
+                .await?;
+                Ok(true)
+            }
+            Message::FetchHistory(payload) => {
+                if !self.state.is_authenticated() {
+                    self.send_error(ERR_UNAUTHORIZED, "authentication required")
+                        .await?;
+                    return Ok(true);
+                }
+                if !self.room_manager.is_subscribed(payload.room_id, self.id) {
+                    self.send_error(
+                        ERR_FORBIDDEN,
+                        format!("not subscribed to room {}", payload.room_id),
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+                let Some(storage) = self.storage.clone() else {
+                    self.send_error(
+                        ERR_INTERNAL_ERROR,
+                        "history pagination requires persistent storage",
+                    )
+                    .await?;
+                    return Ok(true);
+                };
+                let requested = if payload.limit == 0 {
+                    self.room_history_limit
+                } else {
+                    (payload.limit as usize).min(self.room_history_limit)
+                };
+                match storage
+                    .fetch_room_history_before(
+                        payload.room_id,
+                        payload.before_message_id,
+                        requested,
+                    )
+                    .await
+                {
+                    Ok(history) => {
+                        let mut replayed = 0u64;
+                        for record in history {
+                            if let Some(message) =
+                                self.decode_utf8_payload(record.message_id, record.ciphertext)
+                            {
+                                self.send_message(Message::RoomMessage(
+                                    RoomMessagePayload::new(payload.room_id, message)
+                                        .with_message_id(record.message_id),
+                                ))
+                                .await?;
+                                replayed += 1;
+                            }
+                        }
+                        self.send_message(Message::Ack(AckPayload {
+                            message_id: replayed,
+                        }))
+                        .await?;
+                    }
+                    Err(err) => {
+                        self.send_storage_error("fetch_room_history_before", err)
+                            .await?;
+                    }
+                }
+                Ok(true)
+            }
             Message::AuthOk(_)
             | Message::AuthFailed(_)
             | Message::Error(_)
-            | Message::PresenceUpdate(_) => {
+            | Message::PresenceUpdate(_)
+            | Message::MediaResponse(_) => {
                 self.send_error(ERR_BAD_REQUEST, "unexpected client message type")
                     .await?;
                 Ok(true)
@@ -2167,6 +2323,121 @@ where
                     }
                     Err(err) => {
                         self.send_storage_error("set_user_banned", err).await?;
+                    }
+                }
+                Ok(true)
+            }
+            AdminCommand::DeleteUserData { target_username } => {
+                let Some(target) = self
+                    .validate_username_input(&target_username, "target username")
+                    .await?
+                else {
+                    return Ok(true);
+                };
+
+                // GDPR erasure: allowed for admins or for a user deleting their own account data.
+                if !actor_role.is_admin() && target != actor_username {
+                    self.audit_logger
+                        .log(
+                            AuditEvent::new("gdpr_delete_user_data", AuditOutcome::Denied)
+                                .with_actor(&actor_username, actor_role.to_string())
+                                .with_target(&target)
+                                .with_peer_addr(self.peer_addr.to_string())
+                                .with_detail("admin role or self-ownership required"),
+                        )
+                        .await;
+                    self.send_error(ERR_FORBIDDEN, "admin role or self-ownership required")
+                        .await?;
+                    return Ok(true);
+                }
+
+                let Some(storage) = self.storage.clone() else {
+                    self.send_error(
+                        ERR_INTERNAL_ERROR,
+                        "GDPR user deletion requires persistent storage",
+                    )
+                    .await?;
+                    return Ok(true);
+                };
+
+                match storage.delete_user_data(&target).await {
+                    Ok(deleted_rows) => {
+                        for handle in self.session_registry.handles_for_user(&target) {
+                            if handle.id() != self.id {
+                                handle.force_disconnect("user data deleted (GDPR)".to_string());
+                            }
+                        }
+                        self.dispatch_cross_node_admin_control(
+                            &actor_username,
+                            &target,
+                            None,
+                            Some("user data deleted (GDPR)"),
+                        )
+                        .await;
+                        self.audit_logger
+                            .log(
+                                AuditEvent::new("gdpr_delete_user_data", AuditOutcome::Success)
+                                    .with_actor(&actor_username, actor_role.to_string())
+                                    .with_target(&target)
+                                    .with_peer_addr(self.peer_addr.to_string())
+                                    .with_detail(format!("deleted_rows={deleted_rows}")),
+                            )
+                            .await;
+                        self.send_message(Message::Ack(AckPayload {
+                            message_id: deleted_rows,
+                        }))
+                        .await?;
+                    }
+                    Err(err) => {
+                        self.send_storage_error("delete_user_data", err).await?;
+                    }
+                }
+                Ok(true)
+            }
+            AdminCommand::PurgeExpiredMessages { older_than_secs } => {
+                if !actor_role.is_admin() {
+                    self.audit_logger
+                        .log(
+                            AuditEvent::new("retention_purge_messages", AuditOutcome::Denied)
+                                .with_actor(&actor_username, actor_role.to_string())
+                                .with_peer_addr(self.peer_addr.to_string())
+                                .with_detail("admin role required"),
+                        )
+                        .await;
+                    self.send_error(ERR_FORBIDDEN, "admin role required")
+                        .await?;
+                    return Ok(true);
+                }
+
+                let Some(storage) = self.storage.clone() else {
+                    self.send_error(
+                        ERR_INTERNAL_ERROR,
+                        "retention purge requires persistent storage",
+                    )
+                    .await?;
+                    return Ok(true);
+                };
+
+                match storage.purge_messages_older_than(older_than_secs).await {
+                    Ok(deleted_msgs) => {
+                        self.audit_logger
+                            .log(
+                                AuditEvent::new("retention_purge_messages", AuditOutcome::Success)
+                                    .with_actor(&actor_username, actor_role.to_string())
+                                    .with_peer_addr(self.peer_addr.to_string())
+                                    .with_detail(format!(
+                                        "older_than_secs={older_than_secs} deleted={deleted_msgs}"
+                                    )),
+                            )
+                            .await;
+                        self.send_message(Message::Ack(AckPayload {
+                            message_id: deleted_msgs,
+                        }))
+                        .await?;
+                    }
+                    Err(err) => {
+                        self.send_storage_error("purge_messages_older_than", err)
+                            .await?;
                     }
                 }
                 Ok(true)
