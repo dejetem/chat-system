@@ -36,6 +36,14 @@ pub enum Message {
     TypingIndicator(TypingIndicatorPayload),
 
     AdminAction(AdminActionPayload),
+
+    MediaRequest(MediaRequestPayload),
+
+    MediaResponse(MediaResponsePayload),
+
+    ReadReceipt(ReadReceiptPayload),
+
+    FetchHistory(FetchHistoryPayload),
 }
 
 fn check_string_len(value: &str) -> Result<(), ProtocolError> {
@@ -108,7 +116,18 @@ impl Message {
                     check_string_len(reason)
                 }
                 AdminCommand::UnbanUser { target_username } => check_string_len(target_username),
+                AdminCommand::DeleteUserData { target_username } => {
+                    check_string_len(target_username)
+                }
+                AdminCommand::PurgeExpiredMessages { .. } => Ok(()),
             },
+            Message::MediaRequest(payload) => check_string_len(&payload.key),
+            Message::MediaResponse(payload) => {
+                check_string_len(&payload.key)?;
+                check_string_len(&payload.url)
+            }
+            Message::ReadReceipt(payload) => check_string_len(&payload.reader),
+            Message::FetchHistory(_) => Ok(()),
         }
     }
 
@@ -145,6 +164,14 @@ impl Message {
             Message::TypingIndicator(_) => TypingIndicatorPayload::TYPE,
 
             Message::AdminAction(_) => AdminActionPayload::TYPE,
+
+            Message::MediaRequest(_) => MediaRequestPayload::TYPE,
+
+            Message::MediaResponse(_) => MediaResponsePayload::TYPE,
+
+            Message::ReadReceipt(_) => ReadReceiptPayload::TYPE,
+
+            Message::FetchHistory(_) => FetchHistoryPayload::TYPE,
         }
     }
 
@@ -181,6 +208,14 @@ impl Message {
             Message::TypingIndicator(payload) => payload.encode(buffer),
 
             Message::AdminAction(payload) => payload.encode(buffer),
+
+            Message::MediaRequest(payload) => payload.encode(buffer),
+
+            Message::MediaResponse(payload) => payload.encode(buffer),
+
+            Message::ReadReceipt(payload) => payload.encode(buffer),
+
+            Message::FetchHistory(payload) => payload.encode(buffer),
         }
     }
 
@@ -229,6 +264,22 @@ impl Message {
 
             MessageType::AdminAction => {
                 Ok(Message::AdminAction(AdminActionPayload::decode(cursor)?))
+            }
+
+            MessageType::MediaRequest => {
+                Ok(Message::MediaRequest(MediaRequestPayload::decode(cursor)?))
+            }
+
+            MessageType::MediaResponse => Ok(Message::MediaResponse(MediaResponsePayload::decode(
+                cursor,
+            )?)),
+
+            MessageType::ReadReceipt => {
+                Ok(Message::ReadReceipt(ReadReceiptPayload::decode(cursor)?))
+            }
+
+            MessageType::FetchHistory => {
+                Ok(Message::FetchHistory(FetchHistoryPayload::decode(cursor)?))
             }
         }
     }
