@@ -9,6 +9,11 @@ impl Codec {
         Encoder::encode(frame)
     }
 
+    /// Encodes `frame` into a caller-owned reusable buffer without intermediate allocations.
+    pub fn encode_into(frame: &Frame, out: &mut Vec<u8>) -> Result<(), ProtocolError> {
+        Encoder::encode_into(frame, out)
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Frame, ProtocolError> {
         Decoder::decode(bytes)
     }
