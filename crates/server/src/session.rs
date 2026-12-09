@@ -53,6 +53,7 @@ pub struct SessionRegistry {
     node_id: Arc<str>,
     inner: Arc<RwLock<SessionState>>,
     next_message_id: Arc<AtomicU64>,
+    slow_consumer_timeout_ms: Arc<AtomicU64>,
 }
 
 impl Default for SessionRegistry {
@@ -73,7 +74,22 @@ impl SessionRegistry {
             node_id: Arc::from(node_id.into()),
             inner: Arc::new(RwLock::new(SessionState::default())),
             next_message_id: Arc::new(AtomicU64::new(1)),
+            slow_consumer_timeout_ms: Arc::new(AtomicU64::new(
+                SLOW_CONSUMER_TIMEOUT.as_millis() as u64
+            )),
         }
+    }
+
+    /// Updates the slow-consumer backpressure timeout in place across all shared clones.
+    pub fn set_slow_consumer_timeout(&self, slow_consumer_timeout: Duration) {
+        let timeout_ms = slow_consumer_timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
+        self.slow_consumer_timeout_ms
+            .store(timeout_ms, Ordering::Relaxed);
+    }
+
+    /// Returns the currently configured slow-consumer backpressure timeout.
+    pub fn slow_consumer_timeout(&self) -> Duration {
+        Duration::from_millis(self.slow_consumer_timeout_ms.load(Ordering::Relaxed))
     }
 
     /// Returns the cluster node identifier associated with this registry.
@@ -205,26 +221,33 @@ impl SessionRegistry {
         let mut delivered = 0usize;
         let mut dropped_full = 0usize;
         let mut stale_ids = Vec::new();
+        let mut slow_targets: Vec<(ConnectionHandle, Frame)> = Vec::new();
 
+        // Fast pass: deliver non-blockingly to every healthy device first so a slow device
+        // never head-of-line blocks the recipient's other sessions.
         for target in targets {
             match target.try_send(frame.clone()) {
                 Ok(()) => delivered += 1,
                 Err(TrySendError::Closed(_)) => stale_ids.push(target.id()),
                 Err(TrySendError::Full(returned_frame)) => {
-                    match tokio::time::timeout(SLOW_CONSUMER_TIMEOUT, target.send(returned_frame))
-                        .await
-                    {
-                        Ok(Ok(())) => delivered += 1,
-                        Ok(Err(_)) => stale_ids.push(target.id()),
-                        Err(_) => {
-                            dropped_full += 1;
-                            tracing::warn!(
-                                %recipient,
-                                connection_id = %target.id(),
-                                "dropping private message for slow consumer"
-                            );
-                        }
-                    }
+                    slow_targets.push((target, returned_frame));
+                }
+            }
+        }
+
+        // Backpressure pass: give saturated devices a bounded grace window, then drop.
+        let timeout = self.slow_consumer_timeout();
+        for (target, returned_frame) in slow_targets {
+            match tokio::time::timeout(timeout, target.send(returned_frame)).await {
+                Ok(Ok(())) => delivered += 1,
+                Ok(Err(_)) => stale_ids.push(target.id()),
+                Err(_) => {
+                    dropped_full += 1;
+                    tracing::warn!(
+                        %recipient,
+                        connection_id = %target.id(),
+                        "dropping private message for slow consumer"
+                    );
                 }
             }
         }
@@ -488,5 +511,38 @@ mod tests {
             }
         );
         assert_eq!(rx_b.try_recv().unwrap(), frame);
+    }
+
+    #[tokio::test]
+    async fn send_to_user_slow_device_drops_without_blocking_fast_device() {
+        let registry = SessionRegistry::new();
+        let registry_clone = registry.clone();
+        registry.set_slow_consumer_timeout(std::time::Duration::from_millis(20));
+        assert_eq!(
+            registry_clone.slow_consumer_timeout(),
+            std::time::Duration::from_millis(20)
+        );
+
+        let slow_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41101);
+        let (slow_handle, _slow_rx) = ConnectionHandle::new_for_test(ConnectionId(1), slow_addr, 1);
+        let (fast_handle, mut fast_rx) = test_handle(2);
+
+        slow_handle.try_send(dm_frame("alice", "queued")).unwrap();
+
+        registry.register("alice", slow_handle);
+        registry.register("alice", fast_handle);
+
+        let frame = dm_frame("alice", "direct fan-out");
+        let delivery = registry.send_to_user("alice", frame.clone(), None).await;
+
+        assert_eq!(
+            delivery,
+            DirectDelivery::DeliveredLocal {
+                delivered: 1,
+                dropped_full: 1,
+                removed_closed: 0,
+            }
+        );
+        assert_eq!(fast_rx.try_recv().unwrap(), frame);
     }
 }

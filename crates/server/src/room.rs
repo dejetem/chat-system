@@ -35,6 +35,7 @@ struct RoomState {
 pub struct RoomManager {
     inner: Arc<RwLock<RoomState>>,
     next_message_id: Arc<AtomicU64>,
+    slow_consumer_timeout_ms: Arc<AtomicU64>,
 }
 
 impl Default for RoomManager {
@@ -46,10 +47,29 @@ impl Default for RoomManager {
 impl RoomManager {
     /// Creates an empty [`RoomManager`].
     pub fn new() -> Self {
+        Self::with_slow_consumer_timeout(SLOW_CONSUMER_TIMEOUT)
+    }
+
+    /// Creates an empty [`RoomManager`] with an explicit slow-consumer backpressure timeout.
+    pub fn with_slow_consumer_timeout(slow_consumer_timeout: Duration) -> Self {
+        let timeout_ms = slow_consumer_timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
         Self {
             inner: Arc::new(RwLock::new(RoomState::default())),
             next_message_id: Arc::new(AtomicU64::new(1)),
+            slow_consumer_timeout_ms: Arc::new(AtomicU64::new(timeout_ms)),
         }
+    }
+
+    /// Updates the slow-consumer backpressure timeout in place across all shared clones.
+    pub fn set_slow_consumer_timeout(&self, slow_consumer_timeout: Duration) {
+        let timeout_ms = slow_consumer_timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
+        self.slow_consumer_timeout_ms
+            .store(timeout_ms, Ordering::Relaxed);
+    }
+
+    /// Returns the currently configured slow-consumer backpressure timeout.
+    pub fn slow_consumer_timeout(&self) -> Duration {
+        Duration::from_millis(self.slow_consumer_timeout_ms.load(Ordering::Relaxed))
     }
 
     /// Generates the next monotonically increasing message identifier for acknowledgements.
@@ -190,26 +210,33 @@ impl RoomManager {
 
         let mut outcome = BroadcastOutcome::default();
         let mut stale_ids = Vec::new();
+        let mut slow_targets: Vec<(ConnectionHandle, Frame)> = Vec::new();
 
+        // Fast pass: deliver non-blockingly to every healthy subscriber first so a single
+        // slow consumer never head-of-line blocks the rest of the room.
         for target in targets {
             match target.try_send(frame.clone()) {
                 Ok(()) => outcome.delivered += 1,
                 Err(TrySendError::Closed(_)) => stale_ids.push(target.id()),
                 Err(TrySendError::Full(returned_frame)) => {
-                    match tokio::time::timeout(SLOW_CONSUMER_TIMEOUT, target.send(returned_frame))
-                        .await
-                    {
-                        Ok(Ok(())) => outcome.delivered += 1,
-                        Ok(Err(_)) => stale_ids.push(target.id()),
-                        Err(_) => {
-                            outcome.dropped_full += 1;
-                            tracing::warn!(
-                                room_id,
-                                connection_id = %target.id(),
-                                "dropping room message for slow consumer"
-                            );
-                        }
-                    }
+                    slow_targets.push((target, returned_frame));
+                }
+            }
+        }
+
+        // Backpressure pass: give saturated subscribers a bounded grace window, then drop.
+        let timeout = self.slow_consumer_timeout();
+        for (target, returned_frame) in slow_targets {
+            match tokio::time::timeout(timeout, target.send(returned_frame)).await {
+                Ok(Ok(())) => outcome.delivered += 1,
+                Ok(Err(_)) => stale_ids.push(target.id()),
+                Err(_) => {
+                    outcome.dropped_full += 1;
+                    tracing::warn!(
+                        room_id,
+                        connection_id = %target.id(),
+                        "dropping room message for slow consumer"
+                    );
                 }
             }
         }
@@ -420,5 +447,39 @@ mod tests {
         assert_eq!(outcome.delivered, 1);
         assert_eq!(rx1.try_recv().unwrap(), frame_100);
         assert!(rx2.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn broadcast_slow_consumer_drops_without_blocking_fast_subscribers() {
+        let manager = RoomManager::new();
+        let manager_clone = manager.clone();
+        manager.set_slow_consumer_timeout(std::time::Duration::from_millis(20));
+        assert_eq!(
+            manager_clone.slow_consumer_timeout(),
+            std::time::Duration::from_millis(20)
+        );
+
+        let slow_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40101);
+        let (slow_handle, _slow_rx) = ConnectionHandle::new_for_test(ConnectionId(1), slow_addr, 1);
+        let (fast_handle, mut fast_rx) = test_handle(2);
+
+        // Fill slow subscriber's bounded queue to capacity.
+        slow_handle.try_send(room_frame(55, "queued")).unwrap();
+
+        manager.join_room(55, slow_handle);
+        manager.join_room(55, fast_handle);
+
+        let frame = room_frame(55, "live fan-out");
+        let outcome = manager.broadcast(55, frame.clone(), None).await;
+
+        assert_eq!(
+            outcome,
+            BroadcastOutcome {
+                delivered: 1,
+                dropped_full: 1,
+                removed_closed: 0,
+            }
+        );
+        assert_eq!(fast_rx.try_recv().unwrap(), frame);
     }
 }

@@ -193,7 +193,33 @@ where
         room_manager: RoomManager,
         session_registry: SessionRegistry,
     ) -> Self {
-        let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_CHANNEL_CAPACITY);
+        Self::with_buffers(
+            id,
+            peer_addr,
+            reader,
+            writer,
+            authenticator,
+            room_manager,
+            session_registry,
+            OUTBOUND_CHANNEL_CAPACITY,
+            4096,
+        )
+    }
+
+    /// Creates a new [`Connection`] with explicit outbound backpressure queue depth and read buffer size.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_buffers(
+        id: ConnectionId,
+        peer_addr: SocketAddr,
+        reader: R,
+        writer: W,
+        authenticator: Arc<dyn Authenticator>,
+        room_manager: RoomManager,
+        session_registry: SessionRegistry,
+        outbound_capacity: usize,
+        read_buf_capacity: usize,
+    ) -> Self {
+        let (outbound_tx, outbound_rx) = mpsc::channel(outbound_capacity.max(1));
         let (disconnect_tx, disconnect_rx) = watch::channel(None);
         let handle = ConnectionHandle {
             id,
@@ -209,7 +235,11 @@ where
             id,
             peer_addr,
             state: ConnectionState::Unauthenticated,
-            reader: FrameReader::with_max_frame_size(reader, security_config.max_frame_bytes),
+            reader: FrameReader::with_capacity_and_max_frame_size(
+                reader,
+                read_buf_capacity,
+                security_config.max_frame_bytes,
+            ),
             writer: FrameWriter::new(writer),
             outbound_rx,
             disconnect_rx,
@@ -1281,9 +1311,11 @@ where
                     RoomMessagePayload::new(room_id, raw_message.clone())
                         .with_message_id(message_id),
                 ));
-                self.room_manager
+                let outcome = self
+                    .room_manager
                     .broadcast(room_id, broadcast_frame, Some(self.id))
                     .await;
+                self.metrics.add_backpressure_dropped(outcome.dropped_full);
 
                 if let Some(pubsub) = self.pubsub.clone() {
                     let envelope = PubSubEnvelope::RoomBroadcast {
@@ -1406,6 +1438,11 @@ where
                     .session_registry
                     .send_to_user(&recipient, dm_frame.clone(), Some(self.id))
                     .await;
+                if let DirectDelivery::DeliveredLocal { dropped_full, .. } = delivery
+                    && dropped_full > 0
+                {
+                    self.metrics.add_backpressure_dropped(dropped_full);
+                }
                 let delivered_local = if self.storage.is_some() {
                     matches!(
                         delivery,
@@ -1462,11 +1499,14 @@ where
                 let delivered_any = delivered_local || delivered_remote > 0;
                 if self.storage.is_some() {
                     if !delivered_any {
-                        if self.session_registry.is_online(&recipient) {
-                            let _ = self
+                        if self.session_registry.is_online(&recipient)
+                            && let DirectDelivery::DeliveredLocal { dropped_full, .. } = self
                                 .session_registry
                                 .send_to_user(&recipient, dm_frame, None)
-                                .await;
+                                .await
+                            && dropped_full > 0
+                        {
+                            self.metrics.add_backpressure_dropped(dropped_full);
                         }
                         tracing::debug!(
                             connection_id = %self.id,
@@ -1631,13 +1671,17 @@ where
                             target: TypingTarget::Room(room_id),
                             is_typing,
                         };
-                        self.room_manager
+                        let outcome = self
+                            .room_manager
                             .broadcast(
                                 room_id,
                                 Frame::new(Message::TypingIndicator(outbound)),
                                 Some(self.id),
                             )
                             .await;
+                        if outcome.dropped_full > 0 {
+                            self.metrics.add_backpressure_dropped(outcome.dropped_full);
+                        }
 
                         if let Some(pubsub) = self.pubsub.clone() {
                             let envelope = PubSubEnvelope::TypingIndicator {
@@ -1670,13 +1714,18 @@ where
                             target: TypingTarget::Direct(recipient.clone()),
                             is_typing,
                         };
-                        self.session_registry
+                        if let DirectDelivery::DeliveredLocal { dropped_full, .. } = self
+                            .session_registry
                             .send_to_user(
                                 &recipient,
                                 Frame::new(Message::TypingIndicator(outbound)),
                                 Some(self.id),
                             )
-                            .await;
+                            .await
+                            && dropped_full > 0
+                        {
+                            self.metrics.add_backpressure_dropped(dropped_full);
+                        }
 
                         if let Some(pubsub) = self.pubsub.clone() {
                             match pubsub.lookup_user_nodes(&recipient).await {
