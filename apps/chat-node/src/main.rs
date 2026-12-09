@@ -10,6 +10,29 @@ use server::{ObservabilityServer, OtlpTracer, Server, ServerMetrics, load_tls_ac
 use storage::{PgStorage, S3Config, S3MediaStorage};
 use tokio::sync::watch;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StartupOptions {
+    migrate_only: bool,
+    skip_migrations: bool,
+}
+
+impl StartupOptions {
+    fn parse<I, S>(args: I, skip_migrations_env: Option<&str>) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let migrate_only = args.into_iter().any(|arg| arg.as_ref() == "--migrate-only");
+        let skip_migrations = skip_migrations_env
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        Self {
+            migrate_only,
+            skip_migrations,
+        }
+    }
+}
+
 fn main() -> Result<()> {
     // Initialize structured logging honoring OBSERVABILITY_LOG_FORMAT (compact | pretty | json)
     let log_format = std::env::var("OBSERVABILITY_LOG_FORMAT")
@@ -68,10 +91,25 @@ fn main() -> Result<()> {
         "initialized tuned Tokio multi-thread runtime"
     );
 
-    runtime.block_on(async_main(config))
+    let skip_env = std::env::var("SKIP_MIGRATIONS").ok();
+    let opts = StartupOptions::parse(std::env::args(), skip_env.as_deref());
+
+    runtime.block_on(async_main(config, opts))
 }
 
-async fn async_main(config: Config) -> Result<()> {
+async fn async_main(config: Config, opts: StartupOptions) -> Result<()> {
+    if opts.migrate_only {
+        tracing::info!("running PostgreSQL schema migrations (--migrate-only)");
+        let pg_storage = PgStorage::connect_with_config(&config.database)
+            .await
+            .context("failed to connect PostgreSQL storage for migration")?;
+        pg_storage
+            .migrate()
+            .await
+            .context("failed to run PostgreSQL schema migrations")?;
+        tracing::info!("PostgreSQL schema migrations completed successfully");
+        return Ok(());
+    }
     // Create this chat node
     let mut node = NodeInfo::new(
         config.cluster.node_id.clone(),
@@ -91,15 +129,21 @@ async fn async_main(config: Config) -> Result<()> {
     }
     let authenticator = Arc::new(jwt_auth);
 
-    // Connect PostgreSQL and run schema migrations
+    // Connect PostgreSQL and optionally run schema migrations
     let pg_storage = PgStorage::connect_with_config(&config.database)
         .await
         .context("failed to connect PostgreSQL storage")?;
-    pg_storage
-        .migrate()
-        .await
-        .context("failed to run PostgreSQL schema migrations")?;
-    tracing::info!("PostgreSQL storage connected and migrations verified");
+    if opts.skip_migrations {
+        tracing::info!(
+            "PostgreSQL storage connected (SKIP_MIGRATIONS=true; assuming migration job ran)"
+        );
+    } else {
+        pg_storage
+            .migrate()
+            .await
+            .context("failed to run PostgreSQL schema migrations")?;
+        tracing::info!("PostgreSQL storage connected and migrations verified");
+    }
 
     // Initialize S3-compatible media storage configuration if credentials are provided
     if let Some(s3_config) = S3Config::from_media_config(&config.media)
@@ -226,4 +270,43 @@ async fn async_main(config: Config) -> Result<()> {
     run_res?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StartupOptions;
+
+    #[test]
+    fn startup_options_parses_migrate_only_and_skip_migrations() {
+        assert_eq!(
+            StartupOptions::parse(["chat-node"], None),
+            StartupOptions {
+                migrate_only: false,
+                skip_migrations: false,
+            }
+        );
+        assert_eq!(
+            StartupOptions::parse(["chat-node", "--migrate-only"], Some("false")),
+            StartupOptions {
+                migrate_only: true,
+                skip_migrations: false,
+            }
+        );
+        for truthy in ["1", "true", "TRUE", " yes "] {
+            assert_eq!(
+                StartupOptions::parse(["chat-node"], Some(truthy)),
+                StartupOptions {
+                    migrate_only: false,
+                    skip_migrations: true,
+                }
+            );
+        }
+        assert_eq!(
+            StartupOptions::parse(["chat-node"], Some("0")),
+            StartupOptions {
+                migrate_only: false,
+                skip_migrations: false,
+            }
+        );
+    }
 }
