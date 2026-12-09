@@ -10,8 +10,7 @@ use server::{ObservabilityServer, OtlpTracer, Server, ServerMetrics, load_tls_ac
 use storage::{PgStorage, S3Config, S3MediaStorage};
 use tokio::sync::watch;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     // Initialize structured logging honoring OBSERVABILITY_LOG_FORMAT (compact | pretty | json)
     let log_format = std::env::var("OBSERVABILITY_LOG_FORMAT")
         .unwrap_or_else(|_| "compact".to_string())
@@ -29,8 +28,12 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Load and validate configuration
+    // Load and validate configuration before building the tuned Tokio runtime
     let config = Config::from_env();
+    config
+        .performance
+        .validate()
+        .map_err(|msg| anyhow::anyhow!("invalid performance configuration: {msg}"))?;
     config
         .cluster
         .validate()
@@ -40,6 +43,35 @@ async fn main() -> Result<()> {
         .validate()
         .map_err(|msg| anyhow::anyhow!("invalid observability configuration: {msg}"))?;
 
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder
+        .enable_all()
+        .thread_name("chat-worker")
+        .max_blocking_threads(config.performance.max_blocking_threads)
+        .thread_stack_size(config.performance.thread_stack_size_kb * 1024)
+        .global_queue_interval(config.performance.global_queue_interval)
+        .event_interval(config.performance.event_interval);
+    if let Some(worker_threads) = config.performance.worker_threads {
+        rt_builder.worker_threads(worker_threads);
+    }
+    let runtime = rt_builder
+        .build()
+        .context("failed to build tuned Tokio runtime")?;
+
+    tracing::info!(
+        worker_threads = ?config.performance.worker_threads,
+        max_blocking_threads = config.performance.max_blocking_threads,
+        global_queue_interval = config.performance.global_queue_interval,
+        event_interval = config.performance.event_interval,
+        max_connections = config.performance.max_connections,
+        outbound_channel_capacity = config.performance.outbound_channel_capacity,
+        "initialized tuned Tokio multi-thread runtime"
+    );
+
+    runtime.block_on(async_main(config))
+}
+
+async fn async_main(config: Config) -> Result<()> {
     // Create this chat node
     let mut node = NodeInfo::new(
         config.cluster.node_id.clone(),
@@ -178,6 +210,7 @@ async fn main() -> Result<()> {
         .with_virtual_nodes(config.cluster.virtual_nodes)
         .with_reliability_config(config.reliability.clone())
         .with_security_config(config.security.clone())
+        .with_performance_config(config.performance.clone())
         .with_metrics(metrics)
         .with_tracer(tracer)
         .with_room_history_limit(config.database.room_history_limit)

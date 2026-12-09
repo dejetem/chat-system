@@ -7,7 +7,9 @@ use std::time::Duration;
 use anyhow::Context;
 use auth::Authenticator;
 use cluster::{ClusterMembership, DEFAULT_VIRTUAL_NODES, NodeInfo, RoomPartitioner};
-use config::{ObservabilityConfig, ReliabilityConfig, SecurityConfig, ServerConfig};
+use config::{
+    ObservabilityConfig, PerformanceConfig, ReliabilityConfig, SecurityConfig, ServerConfig,
+};
 use protocol::{
     ErrorPayload, Frame, Message, PrivateMessagePayload, RoomMessagePayload,
     TypingIndicatorPayload, TypingTarget,
@@ -69,6 +71,7 @@ pub struct Server {
     room_partitioner: RoomPartitioner,
     reliability_config: ReliabilityConfig,
     security_config: SecurityConfig,
+    performance_config: PerformanceConfig,
     ip_rate_limiter: IpRateLimiter,
     metrics: ServerMetrics,
     tracer: OtlpTracer,
@@ -110,6 +113,7 @@ impl Server {
             room_partitioner,
             reliability_config,
             security_config,
+            performance_config: PerformanceConfig::default(),
             ip_rate_limiter,
             metrics,
             tracer: OtlpTracer::noop(),
@@ -243,6 +247,20 @@ impl Server {
         &self.security_config
     }
 
+    /// Overrides the performance & backpressure configuration (connection cap, buffers, slow-consumer timeout).
+    pub fn with_performance_config(mut self, config: PerformanceConfig) -> Self {
+        let timeout = config.slow_consumer_timeout();
+        self.room_manager.set_slow_consumer_timeout(timeout);
+        self.session_registry.set_slow_consumer_timeout(timeout);
+        self.performance_config = config;
+        self
+    }
+
+    /// Returns a reference to the configured [`PerformanceConfig`].
+    pub fn performance_config(&self) -> &PerformanceConfig {
+        &self.performance_config
+    }
+
     /// Attaches a configured TLS acceptor to terminate TLS on every accepted TCP socket.
     pub fn with_tls(mut self, tls: TlsAcceptorConfig) -> Self {
         self.tls = Some(tls);
@@ -362,6 +380,7 @@ impl Server {
             let room_manager = self.room_manager.clone();
             let session_registry = self.session_registry.clone();
             let presence_manager = self.presence_manager.clone();
+            let metrics = self.metrics.clone();
             let storage = self.storage.clone();
             let relay_shutdown = shutdown_tx.subscribe();
             tokio::spawn(run_pubsub_relay(
@@ -370,6 +389,7 @@ impl Server {
                 room_manager,
                 session_registry,
                 presence_manager,
+                metrics,
                 storage,
                 events_rx,
                 relay_shutdown,
@@ -393,6 +413,17 @@ impl Server {
                 accept_res = listener.accept() => {
                     match accept_res {
                         Ok((mut stream, peer_addr)) => {
+                            if self.active_connections() >= self.performance_config.max_connections {
+                                self.metrics.inc_connections_rejected();
+                                tracing::warn!(
+                                    peer = %peer_addr,
+                                    active_connections = self.active_connections(),
+                                    max_connections = self.performance_config.max_connections,
+                                    "rejecting TCP connection: max_connections reached"
+                                );
+                                drop(stream);
+                                continue;
+                            }
                             if let Err(err) = stream.set_nodelay(true) {
                                 tracing::debug!(peer = %peer_addr, error = %err, "failed to set TCP_NODELAY");
                             }
@@ -407,6 +438,7 @@ impl Server {
                                 room_partitioner: self.room_partitioner.clone(),
                                 reliability_config: self.reliability_config.clone(),
                                 security_config: self.security_config.clone(),
+                                performance_config: self.performance_config.clone(),
                                 ip_rate_limiter: self.ip_rate_limiter.clone(),
                                 metrics: self.metrics.clone(),
                                 tracer: self.tracer.clone(),
@@ -723,6 +755,7 @@ async fn run_pubsub_relay(
     room_manager: RoomManager,
     session_registry: SessionRegistry,
     presence_manager: PresenceManager,
+    metrics: ServerMetrics,
     storage: Option<Arc<dyn ChatStorage>>,
     mut events_rx: broadcast::Receiver<PubSubEnvelope>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -751,7 +784,10 @@ async fn run_pubsub_relay(
                         let frame = Frame::new(Message::RoomMessage(
                             RoomMessagePayload::new(room_id, message).with_message_id(message_id),
                         ));
-                        room_manager.broadcast(room_id, frame, None).await;
+                        let outcome = room_manager.broadcast(room_id, frame, None).await;
+                        if outcome.dropped_full > 0 {
+                            metrics.add_backpressure_dropped(outcome.dropped_full);
+                        }
                     }
                     Ok(PubSubEnvelope::DirectMessage {
                         target_node_id,
@@ -773,7 +809,16 @@ async fn run_pubsub_relay(
                             .send_to_user(&recipient_username, frame, None)
                             .await;
                         let delivered = match delivery {
-                            DirectDelivery::DeliveredLocal { delivered, .. } => delivered,
+                            DirectDelivery::DeliveredLocal {
+                                delivered,
+                                dropped_full,
+                                ..
+                            } => {
+                                if dropped_full > 0 {
+                                    metrics.add_backpressure_dropped(dropped_full);
+                                }
+                                delivered
+                            }
                             DirectDelivery::RecipientNotLocal => 0,
                         };
                         if delivered == 0
@@ -818,7 +863,10 @@ async fn run_pubsub_relay(
                                 target: TypingTarget::Room(room_id),
                                 is_typing,
                             }));
-                            room_manager.broadcast(room_id, frame, None).await;
+                            let outcome = room_manager.broadcast(room_id, frame, None).await;
+                            if outcome.dropped_full > 0 {
+                                metrics.add_backpressure_dropped(outcome.dropped_full);
+                            }
                         } else if let (Some(recipient), Some(target_node)) =
                             (recipient_username, target_node_id)
                         {
@@ -830,9 +878,14 @@ async fn run_pubsub_relay(
                                 target: TypingTarget::Direct(recipient.clone()),
                                 is_typing,
                             }));
-                            session_registry
-                                .send_to_user(&recipient, frame, None)
-                                .await;
+                            if let DirectDelivery::DeliveredLocal { dropped_full, .. } =
+                                session_registry
+                                    .send_to_user(&recipient, frame, None)
+                                    .await
+                                && dropped_full > 0
+                            {
+                                metrics.add_backpressure_dropped(dropped_full);
+                            }
                         }
                     }
                     Ok(PubSubEnvelope::AdminControl {
@@ -897,6 +950,7 @@ struct ConnectionSpawnContext {
     room_partitioner: RoomPartitioner,
     reliability_config: ReliabilityConfig,
     security_config: SecurityConfig,
+    performance_config: PerformanceConfig,
     ip_rate_limiter: IpRateLimiter,
     metrics: ServerMetrics,
     tracer: OtlpTracer,
@@ -915,7 +969,7 @@ where
 {
     let conn_id = ctx.conn_id;
     let peer_addr = ctx.peer_addr;
-    let mut conn = Connection::new(
+    let mut conn = Connection::with_buffers(
         conn_id,
         peer_addr,
         reader,
@@ -923,6 +977,8 @@ where
         ctx.authenticator,
         ctx.room_manager,
         ctx.session_registry,
+        ctx.performance_config.outbound_channel_capacity,
+        ctx.performance_config.socket_read_buf_bytes,
     )
     .with_presence_manager(ctx.presence_manager)
     .with_room_partitioner(ctx.room_partitioner)

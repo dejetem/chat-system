@@ -1,37 +1,51 @@
-use std::io;
-
 use protocol::{
     Codec, Frame, HEADER_SIZE, MAGIC, MAX_FRAME_SIZE, MessageType, ProtocolError, Version,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::error::ConnectionError;
 
-const READER_BUFFER_CAPACITY: usize = 8 * 1024;
+const DEFAULT_READ_BUF_CAPACITY: usize = 4 * 1024;
+const DEFAULT_WRITE_BUF_CAPACITY: usize = 512;
 const SHRINK_THRESHOLD_CAPACITY: usize = 64 * 1024;
 
-/// Reads length-prefixed binary protocol [`Frame`] values from an async byte stream.
+/// Zero-copy buffered reader decoding length-prefixed binary protocol [`Frame`] values
+/// directly from a single contiguous read buffer without intermediate header/payload copies.
 pub struct FrameReader<R> {
-    reader: BufReader<R>,
-    frame_buf: Vec<u8>,
+    reader: R,
+    buf: Vec<u8>,
+    read_pos: usize,
     max_frame_size: usize,
+    base_capacity: usize,
 }
 
 impl<R> FrameReader<R>
 where
     R: AsyncRead + Unpin,
 {
-    /// Creates a new buffered [`FrameReader`] over `reader` with default [`MAX_FRAME_SIZE`].
+    /// Creates a new [`FrameReader`] over `reader` with default [`MAX_FRAME_SIZE`].
     pub fn new(reader: R) -> Self {
-        Self::with_max_frame_size(reader, MAX_FRAME_SIZE)
+        Self::with_capacity_and_max_frame_size(reader, DEFAULT_READ_BUF_CAPACITY, MAX_FRAME_SIZE)
     }
 
-    /// Creates a new buffered [`FrameReader`] enforcing `max_frame_size` (clamped to `1..=MAX_FRAME_SIZE`).
+    /// Creates a new [`FrameReader`] enforcing `max_frame_size` (clamped to `1..=MAX_FRAME_SIZE`).
     pub fn with_max_frame_size(reader: R, max_frame_size: usize) -> Self {
+        Self::with_capacity_and_max_frame_size(reader, DEFAULT_READ_BUF_CAPACITY, max_frame_size)
+    }
+
+    /// Creates a new [`FrameReader`] with explicit initial buffer capacity and max frame size.
+    pub fn with_capacity_and_max_frame_size(
+        reader: R,
+        initial_capacity: usize,
+        max_frame_size: usize,
+    ) -> Self {
+        let base_capacity = initial_capacity.max(512);
         Self {
-            reader: BufReader::with_capacity(READER_BUFFER_CAPACITY, reader),
-            frame_buf: Vec::with_capacity(READER_BUFFER_CAPACITY),
+            reader,
+            buf: Vec::with_capacity(base_capacity),
+            read_pos: 0,
             max_frame_size: max_frame_size.clamp(1, MAX_FRAME_SIZE),
+            base_capacity,
         }
     }
 
@@ -40,69 +54,91 @@ where
         self.max_frame_size = max_frame_size.clamp(1, MAX_FRAME_SIZE);
     }
 
+    fn compact_if_needed(&mut self) {
+        if self.read_pos == 0 {
+            return;
+        }
+        if self.read_pos >= self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+        } else if self.read_pos >= self.buf.capacity() / 2 {
+            self.buf.drain(..self.read_pos);
+            self.read_pos = 0;
+        }
+    }
+
     /// Reads and decodes the next [`Frame`], returning `Ok(None)` on a clean EOF at a frame boundary.
     pub async fn read_frame(&mut self) -> Result<Option<Frame>, ConnectionError> {
-        let mut header = [0u8; HEADER_SIZE];
-        let mut read = 0;
+        self.compact_if_needed();
 
-        while read < HEADER_SIZE {
-            let n = self.reader.read(&mut header[read..]).await?;
+        while self.buf.len() - self.read_pos < HEADER_SIZE {
+            if self.buf.capacity() - self.buf.len() < 512 {
+                self.buf.reserve(self.base_capacity);
+            }
+            let n = self.reader.read_buf(&mut self.buf).await?;
             if n == 0 {
-                return if read == 0 {
+                return if self.buf.len() == self.read_pos {
                     Ok(None)
                 } else {
                     Err(ConnectionError::Protocol(ProtocolError::UnexpectedEof))
                 };
             }
-            read += n;
         }
 
-        // Validate all header fields before allocating or waiting on the payload bytes.
-        let magic = u16::from_be_bytes([header[0], header[1]]);
+        // Validate all header fields in-place before allocating or waiting on payload bytes.
+        let hdr = &self.buf[self.read_pos..self.read_pos + HEADER_SIZE];
+        let magic = u16::from_be_bytes([hdr[0], hdr[1]]);
         if magic != MAGIC {
             return Err(ConnectionError::Protocol(ProtocolError::InvalidMagic));
         }
 
-        Version::try_from(header[2])?;
-        MessageType::try_from(header[3])?;
+        Version::try_from(hdr[2])?;
+        MessageType::try_from(hdr[3])?;
 
-        let payload_len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        let payload_len = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
         if payload_len > self.max_frame_size {
             return Err(ConnectionError::Protocol(ProtocolError::FrameTooLarge));
         }
 
         let total_len = HEADER_SIZE + payload_len;
-        self.frame_buf.resize(total_len, 0);
-        self.frame_buf[..HEADER_SIZE].copy_from_slice(&header);
-
-        if payload_len > 0
-            && let Err(err) = self
-                .reader
-                .read_exact(&mut self.frame_buf[HEADER_SIZE..])
-                .await
-        {
-            if err.kind() == io::ErrorKind::UnexpectedEof {
-                return Err(ConnectionError::Protocol(ProtocolError::UnexpectedEof));
+        if self.buf.len() - self.read_pos < total_len {
+            if self.read_pos > 0 {
+                self.buf.drain(..self.read_pos);
+                self.read_pos = 0;
             }
-            return Err(ConnectionError::Io(err));
+            let needed = total_len.saturating_sub(self.buf.len());
+            if self.buf.capacity() - self.buf.len() < needed {
+                self.buf.reserve(needed);
+            }
+            while self.buf.len() < total_len {
+                let n = self.reader.read_buf(&mut self.buf).await?;
+                if n == 0 {
+                    return Err(ConnectionError::Protocol(ProtocolError::UnexpectedEof));
+                }
+            }
         }
 
-        let frame = Codec::decode(&self.frame_buf)?;
+        let frame_end = self.read_pos + total_len;
+        let frame = Codec::decode(&self.buf[self.read_pos..frame_end])?;
+        self.read_pos = frame_end;
 
-        // Reclaim buffer memory after an unusually large frame.
-        if self.frame_buf.capacity() > SHRINK_THRESHOLD_CAPACITY
-            && self.frame_buf.len() < READER_BUFFER_CAPACITY
-        {
-            self.frame_buf.shrink_to(READER_BUFFER_CAPACITY);
+        if self.read_pos == self.buf.len() {
+            self.buf.clear();
+            self.read_pos = 0;
+            // Reclaim buffer memory after an unusually large frame once drained.
+            if self.buf.capacity() > SHRINK_THRESHOLD_CAPACITY {
+                self.buf.shrink_to(self.base_capacity);
+            }
         }
 
         Ok(Some(frame))
     }
 }
 
-/// Encodes and writes binary protocol [`Frame`] values to an async byte stream.
+/// Encodes and writes binary protocol [`Frame`] values using a reusable internal byte buffer.
 pub struct FrameWriter<W> {
     writer: W,
+    write_buf: Vec<u8>,
 }
 
 impl<W> FrameWriter<W>
@@ -111,14 +147,23 @@ where
 {
     /// Creates a new [`FrameWriter`] over `writer`.
     pub fn new(writer: W) -> Self {
-        Self { writer }
+        Self {
+            writer,
+            write_buf: Vec::with_capacity(DEFAULT_WRITE_BUF_CAPACITY),
+        }
     }
 
-    /// Encodes `frame` with [`Codec::encode`], writes all bytes, and flushes the stream.
+    /// Encodes `frame` directly into the reusable buffer via [`Codec::encode_into`], writes all bytes, and flushes.
     pub async fn write_frame(&mut self, frame: &Frame) -> Result<(), ConnectionError> {
-        let bytes = Codec::encode(frame)?;
-        self.writer.write_all(&bytes).await?;
+        self.write_buf.clear();
+        Codec::encode_into(frame, &mut self.write_buf)?;
+        self.writer.write_all(&self.write_buf).await?;
         self.writer.flush().await?;
+        if self.write_buf.capacity() > SHRINK_THRESHOLD_CAPACITY
+            && self.write_buf.len() < DEFAULT_READ_BUF_CAPACITY
+        {
+            self.write_buf.shrink_to(DEFAULT_WRITE_BUF_CAPACITY);
+        }
         Ok(())
     }
 }

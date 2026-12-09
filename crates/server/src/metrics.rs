@@ -223,6 +223,8 @@ struct MetricsInner {
     cluster_nodes: AtomicUsize,
     connections_accepted_total: AtomicU64,
     connections_closed_total: AtomicU64,
+    connections_rejected_total: AtomicU64,
+    backpressure_dropped_total: AtomicU64,
     auth_success_total: AtomicU64,
     auth_failed_total: AtomicU64,
     messages_room_total: AtomicU64,
@@ -275,6 +277,8 @@ impl ServerMetrics {
                 cluster_nodes: AtomicUsize::new(1),
                 connections_accepted_total: AtomicU64::new(0),
                 connections_closed_total: AtomicU64::new(0),
+                connections_rejected_total: AtomicU64::new(0),
+                backpressure_dropped_total: AtomicU64::new(0),
                 auth_success_total: AtomicU64::new(0),
                 auth_failed_total: AtomicU64::new(0),
                 messages_room_total: AtomicU64::new(0),
@@ -343,6 +347,21 @@ impl ServerMetrics {
         self.inner
             .connections_closed_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_connections_rejected(&self) {
+        self.inner
+            .connections_rejected_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.record_outcome(true);
+    }
+
+    pub fn add_backpressure_dropped(&self, count: usize) {
+        if count > 0 {
+            self.inner
+                .backpressure_dropped_total
+                .fetch_add(count as u64, Ordering::Relaxed);
+        }
     }
 
     pub fn inc_auth_success(&self) {
@@ -516,6 +535,25 @@ impl ServerMetrics {
             out,
             "chat_connections_total{{event=\"closed\"}} {}",
             self.inner.connections_closed_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "chat_connections_rejected_total{{reason=\"max_connections\"}} {}",
+            self.inner
+                .connections_rejected_total
+                .load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP chat_backpressure_dropped_total Total outbound frames dropped due to slow-consumer backpressure."
+        );
+        let _ = writeln!(out, "# TYPE chat_backpressure_dropped_total counter");
+        let _ = writeln!(
+            out,
+            "chat_backpressure_dropped_total {}",
+            self.inner
+                .backpressure_dropped_total
+                .load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
