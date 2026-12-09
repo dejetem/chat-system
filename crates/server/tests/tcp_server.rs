@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use auth::{Claims, JwtAuthenticator, Role};
 use cluster::{ClusterEvent, ClusterMembership, InMemoryClusterHub, NodeInfo, RoomPartitioner};
 use config::{
-    ObservabilityConfig, RateLimitConfig, ReliabilityConfig, SecurityConfig, ServerConfig,
+    ObservabilityConfig, PerformanceConfig, RateLimitConfig, ReliabilityConfig, SecurityConfig,
+    ServerConfig,
 };
 use protocol::{
     AckPayload, AdminActionPayload, AdminCommand, AuthFailedPayload, AuthOkPayload, AuthPayload,
@@ -3264,4 +3265,64 @@ async fn tcp_observability_metrics_health_readyz_alerts_and_otlp_export() {
 
     let _ = obs_shutdown_tx.send(true);
     obs_handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn tcp_max_connections_cap_rejects_excess_and_updates_metrics() {
+    let auth = Arc::new(JwtAuthenticator::from_secret("perf-secret").unwrap());
+    let metrics = ServerMetrics::new("perf-node", "local", &ObservabilityConfig::default());
+    let perf = PerformanceConfig {
+        max_connections: 2,
+        outbound_channel_capacity: 16,
+        slow_consumer_timeout_ms: 25,
+        socket_read_buf_bytes: 1024,
+        ..PerformanceConfig::default()
+    };
+
+    let server = Server::new(
+        ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+        },
+        NodeInfo::new("perf-node".to_string(), "local".to_string(), 0),
+        Arc::clone(&auth) as Arc<dyn auth::Authenticator>,
+    )
+    .with_performance_config(perf)
+    .with_metrics(metrics.clone());
+    let listener = server.bind().await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let active_connections = server.active_connections_counter();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        server
+            .run_with_listener(listener, async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+
+    // Connections 1 and 2 authenticate cleanly (fills max_connections == 2).
+    let (r1, w1) = connect_authenticated_client(addr, &auth, "alice").await;
+    let (r2, w2) = connect_authenticated_client(addr, &auth, "bob").await;
+    assert_eq!(active_connections.load(Ordering::Relaxed), 2);
+
+    // Connection 3 exceeds max_connections == 2 -> immediately dropped by server.
+    let overflow = TcpStream::connect(addr).await.unwrap();
+    let (or, ow) = overflow.into_split();
+    let mut overflow_r = FrameReader::new(or);
+    let mut overflow_w = FrameWriter::new(ow);
+    let _ = overflow_w
+        .write_frame(&Frame::new(Message::Ping(PingPayload)))
+        .await;
+    assert!(matches!(overflow_r.read_frame().await, Ok(None) | Err(_)));
+
+    let prom = metrics.render_prometheus();
+    assert!(prom.contains("chat_connections_rejected_total{reason=\"max_connections\"} 1"));
+    assert!(prom.contains("chat_backpressure_dropped_total 0"));
+
+    drop((r1, w1, r2, w2, overflow_r, overflow_w));
+    wait_for_zero_connections(&active_connections).await;
+
+    shutdown_tx.send(()).unwrap();
+    server_handle.await.unwrap().unwrap();
 }
