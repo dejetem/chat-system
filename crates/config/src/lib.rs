@@ -4,6 +4,7 @@ pub mod cluster;
 pub mod database;
 pub mod media;
 pub mod observability;
+pub mod performance;
 pub mod redis;
 pub mod reliability;
 pub mod security;
@@ -15,6 +16,7 @@ pub use cluster::ClusterConfig;
 pub use database::DatabaseConfig;
 pub use media::MediaConfig;
 pub use observability::ObservabilityConfig;
+pub use performance::PerformanceConfig;
 pub use redis::RedisConfig;
 pub use reliability::ReliabilityConfig;
 pub use security::{RateLimitConfig, SecurityConfig, TlsConfig};
@@ -223,6 +225,43 @@ impl Config {
                     .parse()
                     .expect("Invalid OBSERVABILITY_ALERT_COOLDOWN_SECS"),
                 alert_webhook_url: non_empty_env("OBSERVABILITY_ALERT_WEBHOOK_URL"),
+            },
+
+            performance: PerformanceConfig {
+                worker_threads: non_empty_env("TOKIO_WORKER_THREADS")
+                    .map(|v| v.parse().expect("Invalid TOKIO_WORKER_THREADS")),
+                max_blocking_threads: non_empty_env("TOKIO_MAX_BLOCKING_THREADS")
+                    .unwrap_or_else(|| "512".into())
+                    .parse()
+                    .expect("Invalid TOKIO_MAX_BLOCKING_THREADS"),
+                thread_stack_size_kb: non_empty_env("TOKIO_THREAD_STACK_SIZE_KB")
+                    .unwrap_or_else(|| "2048".into())
+                    .parse()
+                    .expect("Invalid TOKIO_THREAD_STACK_SIZE_KB"),
+                global_queue_interval: non_empty_env("TOKIO_GLOBAL_QUEUE_INTERVAL")
+                    .unwrap_or_else(|| "61".into())
+                    .parse()
+                    .expect("Invalid TOKIO_GLOBAL_QUEUE_INTERVAL"),
+                event_interval: non_empty_env("TOKIO_EVENT_INTERVAL")
+                    .unwrap_or_else(|| "61".into())
+                    .parse()
+                    .expect("Invalid TOKIO_EVENT_INTERVAL"),
+                max_connections: non_empty_env("PERF_MAX_CONNECTIONS")
+                    .unwrap_or_else(|| "100000".into())
+                    .parse()
+                    .expect("Invalid PERF_MAX_CONNECTIONS"),
+                outbound_channel_capacity: non_empty_env("PERF_OUTBOUND_CHANNEL_CAPACITY")
+                    .unwrap_or_else(|| "256".into())
+                    .parse()
+                    .expect("Invalid PERF_OUTBOUND_CHANNEL_CAPACITY"),
+                slow_consumer_timeout_ms: non_empty_env("PERF_SLOW_CONSUMER_TIMEOUT_MS")
+                    .unwrap_or_else(|| "100".into())
+                    .parse()
+                    .expect("Invalid PERF_SLOW_CONSUMER_TIMEOUT_MS"),
+                socket_read_buf_bytes: non_empty_env("PERF_SOCKET_READ_BUF_BYTES")
+                    .unwrap_or_else(|| "4096".into())
+                    .parse()
+                    .expect("Invalid PERF_SOCKET_READ_BUF_BYTES"),
             },
         }
     }
