@@ -81,6 +81,15 @@ pub trait ChatStorage: Send + Sync {
         limit: usize,
     ) -> Result<Vec<StoredMessage>, StorageError>;
 
+    /// Fetches up to `limit` encrypted messages in `room_id` strictly older than `before_message_id`
+    /// (or the most recent `limit` when `before_message_id` is `None`), returned in ascending order.
+    async fn fetch_room_history_before(
+        &self,
+        room_id: u64,
+        before_message_id: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<StoredMessage>, StorageError>;
+
     /// Persists an encrypted direct message, optionally enqueueing it for offline delivery.
     async fn store_private_message(
         &self,
@@ -130,4 +139,23 @@ pub trait ChatStorage: Send + Sync {
         recipient_username: &str,
         message_id: u64,
     ) -> Result<bool, StorageError>;
+
+    /// Durably records that `reader_username` has read `message_id`.
+    /// Returns `true` if this call recorded the read receipt for the first time.
+    async fn record_read_receipt(
+        &self,
+        reader_username: &str,
+        message_id: u64,
+    ) -> Result<bool, StorageError>;
+
+    /// Lists usernames that have recorded a read receipt for `message_id`.
+    async fn list_read_receipts(&self, message_id: u64) -> Result<Vec<String>, StorageError>;
+
+    /// GDPR erasure: deletes a user's messages, offline queues, acks, read receipts, and user row,
+    /// anonymizing references in audit logs. Returns total deleted rows.
+    async fn delete_user_data(&self, username: &str) -> Result<u64, StorageError>;
+
+    /// Retention policy: deletes messages older than `older_than_secs` seconds.
+    /// Returns the number of deleted messages.
+    async fn purge_messages_older_than(&self, older_than_secs: u64) -> Result<u64, StorageError>;
 }

@@ -107,6 +107,12 @@ pub trait MediaStorage: Send + Sync {
 
     /// Computes the canonical URL for addressing `key`.
     fn object_url(&self, key: &str) -> Result<String, StorageError>;
+
+    /// Generates a time-limited presigned `PUT` URL for direct encrypted client uploads.
+    fn presign_put_url(&self, key: &str, expires_in_secs: u64) -> Result<String, StorageError>;
+
+    /// Generates a time-limited presigned `GET` URL for direct encrypted client downloads.
+    fn presign_get_url(&self, key: &str, expires_in_secs: u64) -> Result<String, StorageError>;
 }
 
 /// Validated configuration for S3-compatible object storage signed with AWS SigV4.
@@ -472,6 +478,14 @@ impl MediaStorage for S3MediaStorage {
         let clean_key = validate_media_key(key)?;
         Ok(resolve_object_target(&self.config, &clean_key)?.full_url)
     }
+
+    fn presign_put_url(&self, key: &str, expires_in_secs: u64) -> Result<String, StorageError> {
+        S3MediaStorage::presign_put_url(self, key, expires_in_secs)
+    }
+
+    fn presign_get_url(&self, key: &str, expires_in_secs: u64) -> Result<String, StorageError> {
+        S3MediaStorage::presign_get_url(self, key, expires_in_secs)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -793,6 +807,32 @@ impl MediaStorage for InMemoryMediaStorage {
     fn object_url(&self, key: &str) -> Result<String, StorageError> {
         let clean_key = validate_media_key(key)?;
         Ok(format!("s3://{}/{}", self.bucket, clean_key))
+    }
+
+    fn presign_put_url(&self, key: &str, expires_in_secs: u64) -> Result<String, StorageError> {
+        if expires_in_secs == 0 || expires_in_secs > MAX_PRESIGN_TTL_SECS {
+            return Err(StorageError::Validation(format!(
+                "presign expiry must be between 1 and {MAX_PRESIGN_TTL_SECS} seconds"
+            )));
+        }
+        let clean_key = validate_media_key(key)?;
+        Ok(format!(
+            "https://in-memory.local/{}/{clean_key}?op=put&expires={expires_in_secs}",
+            self.bucket
+        ))
+    }
+
+    fn presign_get_url(&self, key: &str, expires_in_secs: u64) -> Result<String, StorageError> {
+        if expires_in_secs == 0 || expires_in_secs > MAX_PRESIGN_TTL_SECS {
+            return Err(StorageError::Validation(format!(
+                "presign expiry must be between 1 and {MAX_PRESIGN_TTL_SECS} seconds"
+            )));
+        }
+        let clean_key = validate_media_key(key)?;
+        Ok(format!(
+            "https://in-memory.local/{}/{clean_key}?op=get&expires={expires_in_secs}",
+            self.bucket
+        ))
     }
 }
 
