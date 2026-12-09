@@ -63,6 +63,8 @@ at your option.
 
 ### Contribution
 
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, architectural guidelines, and pull request checks, [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community standards, and [SECURITY.md](SECURITY.md) for vulnerability reporting.
+
 Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
 dual licensed as above, without any additional terms or conditions.
